@@ -19,10 +19,11 @@ priv fn bytes_per_second(before: u64, after: u64, ns: u64) -> u64 {
 
 priv struct History {
     priv samples: std.VecDeque<u64> = std.VecDeque.new()
+    priv capacity: u64 = HISTORY
 }
 
 priv fn History.add(mut h: History, value: u64) {
-    if h.samples.len() == HISTORY { let _ = h.samples.pop_front() }
+    if h.samples.len() == h.capacity { let _ = h.samples.pop_front() }
     h.samples.push_back(value)
 }
 
@@ -135,6 +136,7 @@ priv struct Dashboard {
     priv sample: Sample = Sample {}
     priv cpu: Usage = Usage {}
     priv trend: History = History {}
+    priv core_trends: Vec<History> = []
     priv ram: History = History {}
     priv io: Option<DiskIO> = .None
     priv reads: History = History {}
@@ -149,6 +151,10 @@ priv struct Dashboard {
     priv io_view: bool = false
     priv help: bool = false
     priv light: bool = false
+    priv themes: Vec<Theme> = builtin_themes()
+    priv appearance: Appearance = Appearance {}
+    priv preview: Option<Appearance> = .None
+    priv option: u64 = 0
 }
 
 priv fn sampling_processes(d: Dashboard) -> bool { d.panels[3] && !d.table.paused }
@@ -157,6 +163,15 @@ priv fn refresh(mut d: Dashboard, move next: Sample) {
     let elapsed = std.u64.saturating_sub(next.at, d.sample.at)
     d.cpu = cpu_usage(d.sample.cores, mut next.cores)
     d.trend.add(d.cpu.busy)
+    if d.core_trends.len() != next.cores.len() {
+        d.core_trends = Vec.filled(next.cores.len(), History { capacity: 16 })
+    }
+    for i in 0..next.cores.len() {
+        if i < d.sample.cores.len() && next.cores[i].id != d.sample.cores[i].id {
+            d.core_trends[i].samples.clear()
+        }
+        d.core_trends[i].add(next.cores[i].busy)
+    }
     d.ram.add(percent(next.ram.used, next.ram.total))
     d.io = disk_rates(d.sample.drives, next.drives, elapsed)
     if d.io is .Some(io) {
@@ -183,10 +198,19 @@ priv fn key(mut d: Dashboard, code: u32, page: u64) -> bool {
         return false
     }
     if code == 'q' { return true }
-    if d.help {
+    if d.preview.is_some() {
+        appearance_key(mut d, code)
+    } else if d.help {
         d.help = false
     } else if code == '?' || code == 'h' || code == terminal.KEY_F1 {
         d.help = true
+    } else if code == 'o' || code == terminal.KEY_F1 + 1 {
+        d.preview = .Some(d.appearance)
+        d.option = 0
+    } else if code == 't' || code == 'T' {
+        cycle_theme(mut d, code == 'T')
+    } else if code == 'g' {
+        d.appearance.bands = !d.appearance.bands
     } else if code == 'p' || code == 'P' {
         let step = if code == 'p' { 1u64 } else { PRESETS.len() - 1 }
         d.preset = (d.preset + step) % PRESETS.len()

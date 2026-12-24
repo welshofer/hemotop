@@ -4,7 +4,7 @@
 
 ![Hemotop on macOS showing 18 CPU cores, memory and disk usage, network history, and processes sorted by CPU](docs/hemotop.png)
 
-*Captured on macOS in a 136 × 34 terminal. Process names, PIDs, and usernames have been replaced with examples for privacy.*
+*Original block-style dashboard on macOS, 136 × 34 cells. Process names, PIDs, and usernames have been replaced with examples for privacy.*
 
 Hemotop is an unofficial port of the core [btop++](https://github.com/aristocratos/btop) dashboard. It reads OS counters directly and draws the screen with Blood's `terminal` and `ui.tokens` packages. It doesn't launch btop, run shell commands, or need a graphical desktop.
 
@@ -20,7 +20,7 @@ blood build -o hemotop
 ./hemotop
 ```
 
-Press `?` for help and `q` to quit. The four panels fit in 80 × 24 cells, with a minimum of 72 × 19. In a smaller window, press `1` through `4` to hide panels.
+Press `?` for help and `q` to quit. The four panels fit in 80 × 24 cells, with a minimum of 72 × 19. In a smaller window, press `1` through `4` to hide panels or start with `./hemotop -p 2` for a system-only view that fits in 30 × 19 cells.
 
 ## Examples
 
@@ -34,7 +34,24 @@ Press `?` for help and `q` to quit. The four panels fit in 80 × 24 cells, with 
 
 Hemotop takes two initial readings to measure rates, then refreshes every two seconds by default. If either stdin or stdout isn't a terminal, it prints one 100-column snapshot and exits. The snapshot shows one page of processes, not every row.
 
-Use `-l` to limit colors to 256, `-t` for 16 colors and ASCII graphs, or `NO_COLOR=1` for monochrome.
+## Color themes
+
+Press `o` or `F2` to open **Appearance**. Use Up/Down to choose a setting and Left/Right to preview changes on the live dashboard. Enter keeps the changes for this session; Esc restores the previous settings. You can also scroll over the picker to browse themes.
+
+Gradient bands show where a value falls on its scale. Meters change color from left to right. The main CPU graph mirrors total usage above and below its center line, with colors changing outward from the axis. Both halves show the same reading, with the newest sample on the right. Other graphs fill from the bottom up. Single-row graphs color each sample by its value.
+
+Switch between Braille histories and block graphs, or turn off the theme background to keep your terminal's background.
+
+```sh
+./hemotop --list-themes
+./hemotop --theme Aurora
+./hemotop --theme Ember --no-gradient
+./hemotop --theme ./my-colors.theme
+```
+
+`Default` follows the terminal's light or dark background when reported. `Aurora`, `Ember`, and the 16-color `TTY` palette are also built in. Hemotop looks for [btop `.theme` files](https://github.com/aristocratos/btop/tree/main/themes) in `~/.config/hemotop/themes`, `~/.config/btop/themes`, and the `share/btop/themes` directories under `/opt/homebrew`, `/usr/local`, and `/usr`, in that order. `XDG_CONFIG_HOME` overrides `~/.config`. Names are case-insensitive; the first matching name wins.
+
+Use `-l` to limit colors to 256, `-t` for 16 colors and ASCII graphs, or `NO_COLOR=1` for monochrome. Plain snapshots never include color escapes.
 
 ## Controls
 
@@ -42,6 +59,9 @@ Use `-l` to limit colors to 256, `-t` for 16 colors and ASCII graphs, or `NO_COL
 | --- | --- |
 | `1` `2` `3` `4` | Toggle CPU, memory, network, or processes |
 | `p` / `P` | Cycle the four layouts forward / backward |
+| `o` / F2 | Open appearance settings |
+| `t` / `T` | Next / previous color theme |
+| `g` | Toggle gradient bands and process-row fading |
 | `+` / `-` | Increase / decrease the refresh interval by 100 ms |
 | `d` / `i` | Show or hide disk usage / switch to disk I/O graphs |
 | `b` / `n` | Previous / next network interface |
@@ -64,7 +84,7 @@ Click rows to select, scroll with the wheel, and click column headings to sort. 
 - **Disk:** Sizes use powers of 1024. Space used on `/` includes capacity unavailable to the current user, including space shared with other APFS volumes. Read and write speeds cover all drives seen in both samples.
 - **Network:** Rates are bytes per second for one interface. Hemotop starts with the non-loopback interface reporting the most cumulative traffic. Graphs retain up to 1,024 samples.
 
-The monitor displays process names, not full command lines or environment variables. It cannot send signals or change priorities. GPU, battery, temperature, saved configuration, and upstream themes are not implemented.
+The monitor displays process names, not full command lines or environment variables. It cannot send signals or change priorities. GPU, battery, temperature, and saved configuration are not implemented.
 
 ## Development
 

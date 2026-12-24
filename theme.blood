@@ -1,0 +1,140 @@
+namespace hemotop
+
+@derive(Copy)
+priv struct Ramp {
+    priv start: terminal.Color
+    priv mid: terminal.Color = .Default
+    priv end: terminal.Color = .Default
+}
+
+priv fn ramp(start: u32, mid: u32, end: u32) -> Ramp {
+    Ramp { start: terminal.hex_color(start), mid: terminal.hex_color(mid), end: terminal.hex_color(end) }
+}
+
+priv fn mix_channel(a: u8, b: u8, position: u64) -> u8 {
+    ((a.to_u64() * (1000 - position) + b.to_u64() * position + 500) / 1000).to_u8()
+}
+
+priv fn mix(a: terminal.Color, b: terminal.Color, position: u64) -> terminal.Color {
+    let t = std.num.min(1000u64, position)
+    if a is .Rgb { r, g, b: blue } && b is .Rgb { r: r2, g: g2, b: blue2 } {
+        return terminal.rgb(mix_channel(r, r2, t), mix_channel(g, g2, t), mix_channel(blue, blue2, t))
+    }
+    if t < 500 { a } else { b }
+}
+
+// Positions use the same 0..1000 units as the sampled percentages.
+priv fn shade(colors: Ramp, position: u64) -> terminal.Color {
+    if colors.end is .Default { return colors.start }
+    let t = std.num.min(1000u64, position)
+    if colors.mid is .Default { return mix(colors.start, colors.end, t) }
+    if t < 500 { mix(colors.start, colors.mid, t * 2) }
+    else { mix(colors.mid, colors.end, (t - 500) * 2) }
+}
+
+priv struct Palette {
+    priv bg: terminal.Color = terminal.hex_color(0x0c1119)
+    priv fg: terminal.Color = terminal.hex_color(0xdce6ee)
+    priv title: terminal.Color = terminal.hex_color(0xf0f5fa)
+    priv hi: terminal.Color = terminal.hex_color(0xff8291)
+    priv selected_bg: terminal.Color = terminal.hex_color(0x304962)
+    priv selected_fg: terminal.Color = terminal.hex_color(0xffffff)
+    priv inactive: terminal.Color = terminal.hex_color(0x475567)
+    priv line: terminal.Color = terminal.hex_color(0x344254)
+    priv track: terminal.Color = terminal.hex_color(0x293545)
+    priv graph_text: terminal.Color = terminal.hex_color(0x506275)
+    priv cpu_box: terminal.Color = terminal.hex_color(0x59e1b1)
+    priv mem_box: terminal.Color = terminal.hex_color(0xc09fff)
+    priv net_box: terminal.Color = terminal.hex_color(0x62c1ff)
+    priv proc_box: terminal.Color = terminal.hex_color(0xffc371)
+    priv cpu: Ramp = ramp(0x62d5ac, 0xf1d66d, 0xff635f)
+    priv used: Ramp = ramp(0x8160ce, 0xe685cd, 0xff676e)
+    priv available: Ramp = ramp(0xa6652b, 0xffc371, 0xffe998)
+    priv cached: Ramp = ramp(0x276591, 0x66daf0, 0x97f4ff)
+    priv free: Ramp = ramp(0x337c6e, 0x6cdda4, 0xc4f585)
+    priv download: Ramp = ramp(0x5965d9, 0x69a9ff, 0x94f0ff)
+    priv upload: Ramp = ramp(0x993fae, 0xe579c9, 0xffafb0)
+    priv process: Ramp = ramp(0x80dfbd, 0xf1d66d, 0xff635f)
+}
+
+priv fn light_palette() -> Palette {
+    Palette {
+        bg: terminal.hex_color(0xf7fafc), fg: terminal.hex_color(0x253142)
+        title: terminal.hex_color(0x172334), hi: terminal.hex_color(0xb62845)
+        selected_bg: terminal.hex_color(0xcbe4f5), selected_fg: terminal.hex_color(0x142338)
+        inactive: terminal.hex_color(0x8294a5), line: terminal.hex_color(0xb8c6d4)
+        track: terminal.hex_color(0xd9e2ea), graph_text: terminal.hex_color(0xacbac8)
+        cpu_box: terminal.hex_color(0x007556), mem_box: terminal.hex_color(0x7040b6)
+        net_box: terminal.hex_color(0x0066a6), proc_box: terminal.hex_color(0xa45408)
+        cpu: ramp(0x007556, 0xad740b, 0xc02849), used: ramp(0x5143a0, 0x963a8e, 0xbe214a)
+        available: ramp(0x7c551b, 0xa66d00, 0xc85516), cached: ramp(0x166e84, 0x075878, 0x2f4696)
+        free: ramp(0x358954, 0x007556, 0x005544), download: ramp(0x5b66af, 0x0066a6, 0x005169)
+        upload: ramp(0x934daa, 0xb83488, 0xae2150), process: ramp(0x026550, 0x915d00, 0xb11a36)
+    }
+}
+
+priv fn ansi_ramp(a: u8, b: u8, c: u8) -> Ramp {
+    Ramp { start: terminal.ansi(a), mid: terminal.ansi(b), end: terminal.ansi(c) }
+}
+
+priv fn builtin_themes() -> Vec<Theme> {
+    [
+        Theme { name: "Default", colors: Palette {} }
+        Theme { name: "TTY", colors: Palette {
+            bg: .Default, fg: .Default, title: .Default, hi: terminal.ansi(9)
+            selected_bg: terminal.ansi(4), selected_fg: terminal.ansi(15)
+            inactive: terminal.ansi(8), line: terminal.ansi(8), track: terminal.ansi(8), graph_text: terminal.ansi(8)
+            cpu_box: terminal.ansi(2), mem_box: terminal.ansi(5), net_box: terminal.ansi(6), proc_box: terminal.ansi(3)
+            cpu: ansi_ramp(10, 11, 9), used: ansi_ramp(5, 13, 9), available: ansi_ramp(3, 11, 11)
+            cached: ansi_ramp(4, 6, 14), free: ansi_ramp(2, 10, 10), download: ansi_ramp(4, 12, 14)
+            upload: ansi_ramp(5, 13, 13), process: ansi_ramp(10, 11, 9)
+        } }
+        Theme { name: "Aurora", colors: Palette {
+            bg: terminal.hex_color(0x100e26), fg: terminal.hex_color(0xdeddfb), hi: terminal.hex_color(0x83f4de)
+            selected_bg: terminal.hex_color(0x493b81), line: terminal.hex_color(0x413969), track: terminal.hex_color(0x272344)
+            cpu_box: terminal.hex_color(0x52dcdb), mem_box: terminal.hex_color(0xb18cff)
+            net_box: terminal.hex_color(0x6ca4ff), proc_box: terminal.hex_color(0xf18ad4)
+            cpu: ramp(0x3eb2f5, 0x64f5c5, 0xd6ff7e), used: ramp(0x6654e4, 0xad8aff, 0xff85db)
+            download: ramp(0x4852da, 0x4daefa, 0x9dffea), upload: ramp(0x9957d9, 0xf285ed, 0xffc2bc)
+            process: ramp(0x86d6ff, 0xb6a5ff, 0xff98de)
+        } }
+        Theme { name: "Ember", colors: Palette {
+            bg: terminal.hex_color(0x191113), fg: terminal.hex_color(0xf4ded0), hi: terminal.hex_color(0xff9d65)
+            selected_bg: terminal.hex_color(0x763c39), line: terminal.hex_color(0x55373b), track: terminal.hex_color(0x40272c)
+            cpu_box: terminal.hex_color(0xff8869), mem_box: terminal.hex_color(0xe9ad62)
+            net_box: terminal.hex_color(0xf395b1), proc_box: terminal.hex_color(0xffcf87)
+            cpu: ramp(0xffda80, 0xff8f40, 0xf63661), used: ramp(0x9c404a, 0xff765b, 0xffc769)
+            download: ramp(0xa65482, 0xff8d9b, 0xffd2ac), upload: ramp(0x9d375f, 0xfc616e, 0xffb055)
+            process: ramp(0xffc795, 0xff9a5a, 0xff5366)
+        } }
+    ]
+}
+
+priv struct Theme { priv name: str, priv colors: Palette }
+
+@derive(Copy)
+priv struct Appearance {
+    priv index: u64 = 0
+    priv bands: bool = true
+    priv background: bool = true
+    priv braille: bool = true
+}
+
+priv fn active_palette(d: Dashboard) -> Palette {
+    let p = if d.appearance.index == 0 && d.light { light_palette() }
+            else { d.themes[d.appearance.index].colors.clone() }
+    if !d.appearance.background { p.bg = .Default }
+    if !d.appearance.bands {
+        p.cpu = solid(p.cpu)
+        p.used = solid(p.used)
+        p.available = solid(p.available)
+        p.cached = solid(p.cached)
+        p.free = solid(p.free)
+        p.download = solid(p.download)
+        p.upload = solid(p.upload)
+        p.process = Ramp { start: p.process.start }
+    }
+    p
+}
+
+priv fn solid(colors: Ramp) -> Ramp { Ramp { start: shade(colors, 500) } }

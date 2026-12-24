@@ -20,15 +20,15 @@ priv fn details(mut g: terminal.Grid, a: ui.tokens.Area, d: Dashboard, p: Palett
     let x = a.x.to_u64() + 2
     let y = a.y.to_u64() + 1
     let w = a.w.to_u64() - 4
-    put(mut g, x, y, w, "${row.pid}  ${row.name}  [${row.state}]", bold(p.proc))
+    put(mut g, x, y, w, "${row.pid}  ${row.name}  [${row.state}]", bold(p, p.title))
     let age = if row.restricted { "-" } else { duration(row.age) }
-    put(mut g, x, y + 1, w, "Parent ${row.parent}   Age $age   ${row.user}", ink(.Default))
+    put(mut g, x, y + 1, w, "Parent ${row.parent}   Age $age   ${row.user}", ink(p, p.fg))
     if a.h >= 9 {
         let stats = if row.restricted { "Task statistics restricted" } else {
             "${row.threads} threads   ${size_text(row.rss)} RSS   ${duration(row.cpu_ns / 1_000_000_000)} CPU"
         }
-        put(mut g, x, y + 2, w, stats, ink(p.muted))
-        terminal.hline(mut g, x, y + 3, w, .Single, ink(p.track))
+        put(mut g, x, y + 2, w, stats, muted(p))
+        terminal.hline(mut g, x, y + 3, w, .Single, ink(p, p.line))
     }
 }
 
@@ -59,7 +59,7 @@ priv fn process_panel(mut g: terminal.Grid, a: ui.tokens.Area, d: Dashboard, p: 
     let title = "4 PROC  ${t.lines.len()}"
     if t.paused { title.push("  PAUSED") }
     if t.as_tree { title.push("  tree") }
-    frame(mut g, a, p.proc, title, sort_tag(t))
+    frame(mut g, a, p, p.proc_box, title, sort_tag(t))
     if t.details { details(mut g, a, d, p) }
     let widths = column_widths(w)
     let page = page_size(t, a)
@@ -72,7 +72,7 @@ priv fn process_panel(mut g: terminal.Grid, a: ui.tokens.Area, d: Dashboard, p: 
         if span == 0 { continue }
         let column = COLUMNS[j]
         let align_left = column is .Name | .User
-        let style = if column == t.sort { bold(p.proc) } else { ink(p.muted) }
+        let style = if column == t.sort { bold(p, p.hi) } else { bold(p, p.title) }
         if align_left { put(mut g, x, y, span, headings[j], style) }
         else { right(mut g, x + span, y, span, headings[j], style) }
         for i in t.offset..end {
@@ -81,29 +81,35 @@ priv fn process_panel(mut g: terminal.Grid, a: ui.tokens.Area, d: Dashboard, p: 
             let cy = y + 1 + i - t.offset
             let selected = t.pinned.is_some() && t.cursor == i
             let text = cell_value(column, row, line, span, d)
-            let color = if column is .Cpu && row.cpu > 0 { heat(p, row.cpu) }
-                        else if column is .Memory { p.mem }
-                        else if column is .Name { terminal.Color.Default } else { p.muted }
-            let cell = if selected { terminal.style_full(p.proc, .Default, terminal.ATTR_REVERSE) } else { ink(color) }
+            let color = match column {
+                .Pid | .User => p.fg
+                .Cpu => shade(p.process, row.cpu)
+                .Memory => shade(p.process, percent(row.rss, d.sample.ram.total))
+                .Name | .Threads => p.process.start
+            }
+            let fade = if d.appearance.bands { (i - t.offset) * 650 / page } else { 0 }
+            let cell = if selected { selection(p) } else { ink(p, mix(color, p.inactive, fade)) }
             if selected && j == 0 { terminal.clear_rect(mut g, terminal.rect(left - 1, cy, w + 2, 1), cell) }
             if align_left { let _ = terminal.put_str_fit(mut g, x, cy, span, text, cell, .Right) }
             else { right(mut g, x + span, cy, span, text, cell) }
         }
         x += span + 1
     }
-    if end == 0 { put(mut g, left, y + 1, w, "No matching processes", ink(p.muted)) }
+    if end == 0 { put(mut g, left, y + 1, w, "No matching processes", muted(p)) }
     let position = if end == 0 { " 0 " } else { " ${t.offset + 1}-$end/${t.lines.len()} " }
     let bottom = a.bottom() - 1
     if !t.filter.is_empty() {
-        let _ = terminal.put_str_fit(mut g, left, bottom, w - position.len() - 1, " /${t.filter} ", bold(p.proc), .Right)
+        let _ = terminal.put_str_fit(mut g, left, bottom, w - position.len() - 1, " /${t.filter} ", bold(p, p.hi), .Right)
     }
-    right(mut g, a.right() - 2, bottom, w, position, ink(p.muted))
+    right(mut g, a.right() - 2, bottom, w, position, muted(p))
 }
 
 priv fn help_panel(mut g: terminal.Grid, p: Palette) {
     let keys = [
         ("1 2 3 4", "Toggle CPU, memory, network, processes")
         ("p / P", "Next / previous layout preset")
+        ("o / F2", "Color themes, gradient bands and graphs")
+        ("t / T / g", "Next / previous theme / toggle bands")
         ("+ / -", "Increase / decrease interval by 100 ms")
         ("d / i", "Toggle disk usage / I/O graphs")
         ("b / n", "Previous / next network interface")
@@ -125,11 +131,11 @@ priv fn help_panel(mut g: terminal.Grid, p: Palette) {
     let x = (g.cols - w) / 2
     let y = (g.rows - h) / 2
     let a = terminal.rect(x, y, w, h)
-    terminal.clear_rect(mut g, a, ink(.Default))
-    frame(mut g, a, p.proc, "$PROGRAM / Blood", "Esc close")
+    terminal.clear_rect(mut g, a, ink(p, p.fg))
+    frame(mut g, a, p, p.proc_box, "$PROGRAM / Blood", "Esc close")
     for i in 0..h - 2 {
-        put(mut g, x + 2, y + 1 + i, 11, keys[i].0, bold(p.cpu))
-        put(mut g, x + 13, y + 1 + i, w - 15, keys[i].1, ink(.Default))
+        put(mut g, x + 2, y + 1 + i, 11, keys[i].0, bold(p, p.hi))
+        put(mut g, x + 13, y + 1 + i, w - 15, keys[i].1, ink(p, p.fg))
     }
 }
 
@@ -140,35 +146,40 @@ priv fn footer(mut g: terminal.Grid, d: Dashboard, p: Palette) {
     if t.editing {
         let hint = if g.cols >= 48 { "Enter apply   Esc cancel" } else { "" }
         let query = ui.tokens.fit(t.filter, g.cols - hint.len() - 12, .Left)
-        put(mut g, 1, y, g.cols - 1, "Filter: $query▏", bold(p.proc))
-        right(mut g, g.cols - 1, y, hint.len(), hint, ink(p.muted))
+        put(mut g, 1, y, g.cols - 1, "Filter: $query▏", bold(p, p.title))
+        right(mut g, g.cols - 1, y, hint.len(), hint, muted(p))
         return
     }
-    put(mut g, 1, y, PROGRAM.len(), PROGRAM, bold(p.hot))
+    put(mut g, 1, y, PROGRAM.len(), PROGRAM, bold(p, p.hi))
+    if g.cols >= 30 && g.cols < 40 {
+        right(mut g, g.cols - 1, y, 20, "o theme  ?  q quit", ink(p, p.fg))
+        return
+    }
     let hints: Vec<(str, str)> = if d.panels[3] { [
-        ("1-4", "panels"), ("/", "filter"), ("↑↓", "select"), ("←→", "sort"),
+        ("1-4", "panels"), ("o", "theme"), ("/", "filter"), ("↑↓", "select"), ("←→", "sort"),
         ("Enter", "info"), ("e", "tree"), ("u", if t.paused { "resume" } else { "pause" })
     ] } else { [
-        ("1-4", "panels"), ("p", "preset"), ("+/-", "interval"), ("i", "disk I/O"), ("b/n", "interface")
+        ("1-4", "panels"), ("o", "theme"), ("p", "preset"), ("+/-", "interval"), ("i", "disk I/O"), ("b/n", "interface")
     ] }
     let x = PROGRAM.len() + 4
     for item in hints {
         let size = item.0.str_width() + item.1.len() + 1
         if x + size + 16 > g.cols { break }
-        put(mut g, x, y, size, item.0, bold(p.cpu))
-        put(mut g, x + item.0.str_width() + 1, y, size, item.1, ink(p.muted))
+        put(mut g, x, y, size, item.0, bold(p, p.hi))
+        put(mut g, x + item.0.str_width() + 1, y, size, item.1, muted(p))
         x += size + 2
     }
-    if g.cols >= PROGRAM.len() + 18 { right(mut g, g.cols - 1, y, 15, "? help  q quit", ink(.Default)) }
+    if g.cols >= PROGRAM.len() + 18 { right(mut g, g.cols - 1, y, 15, "? help  q quit", ink(p, p.fg)) }
 }
 
 priv fn render(mut g: terminal.Grid, mut d: Dashboard, interactive: bool) {
     terminal.clear(mut g)
-    let p = palette(d.light)
+    let p = active_palette(d)
+    if !(p.bg is .Default) { terminal.clear_rect(mut g, terminal.rect(0, 0, g.cols, g.rows), ink(p, p.fg)) }
     let l = layout(d, g.cols, g.rows)
     if !l.message.is_empty() {
         let x = std.u64.saturating_sub(g.cols, l.message.len()) / 2
-        put(mut g, x, g.rows / 2, g.cols, l.message, bold(p.proc))
+        put(mut g, x, g.rows / 2, g.cols, l.message, bold(p, p.hi))
     } else {
         if !l.cpu.is_empty() { cpu_panel(mut g, l.cpu, d, p, interactive) }
         if !l.mem.is_empty() { memory_panel(mut g, l.mem, d, p) }
@@ -186,9 +197,10 @@ priv fn render(mut g: terminal.Grid, mut d: Dashboard, interactive: bool) {
     if interactive { footer(mut g, d, p) }
     else if g.rows > 0 {
         let note = if d.panels[3] { "MEM: resident size   CPU%: share of total CPU" } else { "Network: bytes per second" }
-        put(mut g, 1, g.rows - 1, g.cols, "Binary units   $note", ink(p.muted))
+        put(mut g, 1, g.rows - 1, g.cols, "Binary units   $note", muted(p))
     }
     if d.help { help_panel(mut g, p) }
+    if d.preview.is_some() { appearance_panel(mut g, d, p) }
 }
 
 priv fn tag_key(a: ui.tokens.Area, tag: str, x: u64, left: u32, right: u32) -> Option<u32> {
@@ -219,6 +231,10 @@ priv fn handle(mut d: Dashboard, event: terminal.Event, width: u64, height: u64)
     if event is .Key { code, mods, kind, .. } && kind != terminal.KEY_RELEASE {
         if (mods & terminal.MOD_CTRL) != 0 { return event.types('c') || code == 3 }
         return key(mut d, code, page)
+    }
+    if d.preview.is_some() {
+        appearance_mouse(mut d, event, width, height)
+        return false
     }
     if d.help || d.table.editing { return false }
     if event is .Mouse { kind, button, col, row, .. } && kind == terminal.MOUSE_PRESS && button == 0
