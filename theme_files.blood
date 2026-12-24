@@ -1,0 +1,155 @@
+namespace hemotop
+
+priv struct ThemeError { priv reason: str }
+
+priv fn parse_color(text: str) -> Option<terminal.Color> {
+    if text.starts_with("#") {
+        if text.len() != 3 && text.len() != 7 { return .None }
+        let bytes = [0u8; 3]
+        let n = (try std.enc.hex_decode(text[1..text.len()], mut bytes)).ok()?
+        if n == 1 { return .Some(terminal.rgb(bytes[0], bytes[0], bytes[0])) }
+        return .Some(terminal.rgb(bytes[0], bytes[1], bytes[2]))
+    }
+    let parts = text.split_whitespace()
+    if parts.len() != 3 { return .None }
+    let r = (try std.num.parse_u8(parts[0])).ok()?
+    let g = (try std.num.parse_u8(parts[1])).ok()?
+    let b = (try std.num.parse_u8(parts[2])).ok()?
+    .Some(terminal.rgb(r, g, b))
+}
+
+priv fn theme_value(raw: str, key: str) -> Option<terminal.Color> {
+    let value = raw.trim()
+    if value.starts_with("\"") {
+        let end = (try value.find_from("\"", 1)).ok()?
+        let rest = value[end + 1..value.len()].trim()
+        if !rest.is_empty() && !rest.starts_with("#") { return .None }
+        value = value[1..end].trim()
+    }
+    if value.is_empty() && (key == "main_bg" || key.ends_with("_mid") || key.ends_with("_end")) {
+        return .Some(terminal.Color.Default)
+    }
+    parse_color(value)
+}
+
+priv fn take_ramp(mut colors: Map<str, terminal.Color>, key: str, fallback: Ramp) -> Ramp {
+    let .Some(start) = colors.remove("${key}_start") else { return fallback }
+    Ramp {
+        start, mid: colors.remove("${key}_mid") ?? terminal.Color.Default
+        end: colors.remove("${key}_end") ?? terminal.Color.Default
+    }
+}
+
+priv fn parse_theme(text: str) -> Palette fails { ThemeError } {
+    let colors: Map<str, terminal.Color> = Map.new()
+    let line_no: u64 = 0
+    for raw in text.lines() {
+        line_no += 1
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let .Ok(pair) = try line.split_once("=") else { fail ThemeError { reason: "expected '=' on line $line_no" } }
+        let field = pair.before.trim()
+        if !field.starts_with("theme[") || !field.ends_with("]") || field.len() < 8 {
+            fail ThemeError { reason: "expected theme[key] on line $line_no" }
+        }
+        let key = field[6..field.len() - 1].trim()
+        let .Some(color) = theme_value(pair.after, key) else {
+            fail ThemeError { reason: "invalid color on line $line_no" }
+        }
+        colors.insert(key, color)
+    }
+    // A btop file can contain keys for panels Hemotop doesn't draw. Require at least one match.
+    let count = colors.len()
+    let p = Palette {}
+    p.bg = colors.remove("main_bg") ?? p.bg
+    p.fg = colors.remove("main_fg") ?? p.fg
+    p.title = colors.remove("title") ?? p.fg
+    p.hi = colors.remove("hi_fg") ?? p.hi
+    p.selected_bg = colors.remove("selected_bg") ?? p.selected_bg
+    p.selected_fg = colors.remove("selected_fg") ?? p.selected_fg
+    p.inactive = colors.remove("inactive_fg") ?? p.inactive
+    p.line = colors.remove("div_line") ?? p.inactive
+    p.track = colors.remove("meter_bg") ?? p.inactive
+    p.graph_text = colors.remove("graph_text") ?? p.inactive
+    p.cpu_box = colors.remove("cpu_box") ?? p.cpu_box
+    p.mem_box = colors.remove("mem_box") ?? p.mem_box
+    p.net_box = colors.remove("net_box") ?? p.net_box
+    p.proc_box = colors.remove("proc_box") ?? p.proc_box
+    p.cpu = take_ramp(mut colors, "cpu", p.cpu)
+    p.used = take_ramp(mut colors, "used", p.used)
+    p.available = take_ramp(mut colors, "available", p.available)
+    p.cached = take_ramp(mut colors, "cached", p.cached)
+    p.free = take_ramp(mut colors, "free", p.free)
+    p.download = take_ramp(mut colors, "download", p.download)
+    p.upload = take_ramp(mut colors, "upload", p.upload)
+    p.process = take_ramp(mut colors, "process", p.cpu)
+    if colors.len() == count { fail ThemeError { reason: "no supported colors in theme" } }
+    p
+}
+
+priv fn read_theme(path: str) -> Palette needs { std.sys.Fs } fails { ThemeError } {
+    let text = try {
+        let data = std.sys.Fs.read_regular_bounded(path, 65536)?
+        data.to_str()?
+    } catch {
+        std.sys.IoError { kind, .. } => fail ThemeError { reason: "cannot read theme ($kind)" }
+        std.Malformed { .. } => fail ThemeError { reason: "invalid UTF-8" }
+    }
+    parse_theme(text)?
+}
+
+priv fn theme_index(themes: Vec<Theme>, name: str) -> Option<u64> {
+    for i in 0..themes.len() {
+        if themes[i].name.eq_ignore_ascii_case(name) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn scan_themes(mut themes: Vec<Theme>, dir: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let files = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .NotFound) { std.sys.Stdio.eprintln("$PROGRAM: ${terminal.sanitize_visible(dir)}: $kind") }
+            return
+        }
+    }
+    for file in files {
+        if !(file.kind is .File | .Symlink) || !file.name.ends_with(".theme") || file.name.len() <= 6 { continue }
+        let name = terminal.sanitize_visible(file.name[0..file.name.len() - 6])
+        if theme_index(themes, name).is_some() { continue }
+        let path = std.path.join(dir, file.name)
+        let colors = try { read_theme(path)? } catch {
+            ThemeError { reason } => {
+                std.sys.Stdio.eprintln("$PROGRAM: ${terminal.sanitize_visible(path)}: $reason")
+                continue
+            }
+        }
+        themes.push(Theme { name, colors })
+    }
+}
+
+priv fn discover_themes() -> Vec<Theme> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let themes = builtin_themes()
+    let config = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    if config.is_empty() && std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
+        config = std.path.join(home, ".config")
+    }
+    if !config.is_empty() {
+        scan_themes(mut themes, std.path.join(config, "hemotop/themes"))
+        scan_themes(mut themes, std.path.join(config, "btop/themes"))
+    }
+    for dir in ["/opt/homebrew/share/btop/themes", "/usr/local/share/btop/themes", "/usr/share/btop/themes"] {
+        scan_themes(mut themes, dir)
+    }
+    themes
+}
+
+priv fn choose_theme(mut themes: Vec<Theme>, name: str) -> u64 needs { std.sys.Fs } fails { ThemeError } {
+    if theme_index(themes, name) is .Some(i) { return i }
+    if !name.ends_with(".theme") {
+        fail ThemeError { reason: "unknown theme (see --list-themes or use a .theme path)" }
+    }
+    let colors = read_theme(name)?
+    let file = std.path.file_name(name) ?? fail ThemeError { reason: "invalid file name" }
+    themes.push(Theme { name: terminal.sanitize_visible(file), colors })
+    themes.len() - 1
+}

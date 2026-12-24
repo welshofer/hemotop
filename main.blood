@@ -17,6 +17,12 @@ priv struct Options {
     priv reverse: bool
     @cli.Command(help: "Group processes under their parents")
     priv tree: bool
+    @cli.Command(default: "Default", value_name: "NAME|FILE", help: "Use a built-in theme, installed btop theme or .theme file")
+    priv theme: str
+    @cli.Command(help: "List available color themes and exit")
+    priv list_themes: bool
+    @cli.Command(help: "Use solid colors instead of gradient bands")
+    priv no_gradient: bool
     @cli.Command(short: "l", help: "Limit colors to the 256-color palette")
     priv low_color: bool
     @cli.Command(short: "t", help: "Use ASCII graph symbols and at most 16 colors")
@@ -90,7 +96,7 @@ priv fn drive(mut host: terminal.Host, mut d: Dashboard, mut users: Map<u32, str
     }
 }
 
-priv fn start(opts: Options, sort: Sort) -> u8
+priv fn start(opts: Options, sort: Sort, move themes: Vec<Theme>, index: u64, live: bool) -> u8
     needs { Metrics, std.sys.Stdio, std.sys.Env, std.sys.Clock, terminal.HostSys, std.os.Libc, std.os.ExitCleanup }
     fails { ReadError }
 {
@@ -100,14 +106,13 @@ priv fn start(opts: Options, sort: Sort) -> u8
     let d = Dashboard {
         interval: opts.update, model: Metrics.model(), process_at: first.at, sample: first
         panels, preset: opts.preset
+        themes, appearance: Appearance { index, bands: !opts.no_gradient, braille: live && !opts.tty }
         table: Table { sort, reverse: opts.reverse, as_tree: opts.tree, filter: terminal.sanitize_visible(opts.filter) }
     }
     // Start with a measured interval, never a boot-to-date average or a made-up graph.
     std.sys.Clock.sleep(std.time.millis(std.num.min(200u64, opts.update).to_i64()))
     refresh(mut d, Metrics.read(mut users, panels[3])?)
-    if opts.once || !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
-        return output(snapshot(mut d, opts.tty))
-    }
+    if !live { return output(snapshot(mut d, opts.tty)) }
     let caps = terminal.caps_from_env()
     if opts.tty {
         caps.glyphs = .Ascii
@@ -123,7 +128,7 @@ priv fn start(opts: Options, sort: Sort) -> u8
 }
 
 priv fn run(args: Vec<str>) -> u8
-    needs { Metrics, std.sys.Stdio, std.sys.Env, std.sys.Clock, terminal.HostSys, std.os.Libc, std.os.ExitCleanup }
+    needs { Metrics, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, terminal.HostSys, std.os.Libc, std.os.ExitCleanup }
 {
     let opts = try { cli.parse_versioned<Options>(PROGRAM, "$PROGRAM 0.1.0 (Blood)", args)? } catch {
         u => return match u.kind {
@@ -145,7 +150,22 @@ priv fn run(args: Vec<str>) -> u8
         std.sys.Stdio.eprintln("$PROGRAM: --sort takes pid, program, threads, user, memory or cpu")
         return 2
     }
-    try { start(opts, sort)? } catch {
+    let live = !opts.once && std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
+    let themes = if live || opts.list_themes || !opts.theme.eq_ignore_ascii_case("Default") {
+        discover_themes()
+    } else { builtin_themes() }
+    if opts.list_themes {
+        let names = ""
+        for theme in themes { names.push("${theme.name}\n") }
+        return output(names)
+    }
+    let index = try { choose_theme(mut themes, opts.theme)? } catch {
+        ThemeError { reason } => {
+            std.sys.Stdio.eprintln("$PROGRAM: ${terminal.sanitize_visible(opts.theme)}: $reason")
+            return 2
+        }
+    }
+    try { start(opts, sort, move themes, index, live)? } catch {
         ReadError { message } => { std.sys.Stdio.eprintln("$PROGRAM: $message"); 1 }
     }
 }

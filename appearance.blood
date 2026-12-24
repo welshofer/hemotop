@@ -1,0 +1,117 @@
+namespace hemotop
+
+@derive(Copy)
+priv enum Setting { Theme, Background, Bands, Graph }
+
+priv const SETTINGS: [Setting; 4] = [.Theme, .Background, .Bands, .Graph]
+
+priv fn cycle_theme(mut d: Dashboard, previous: bool) {
+    let n = d.themes.len()
+    let step = if previous { n - 1 } else { 1 }
+    d.appearance.index = (d.appearance.index + step) % n
+}
+
+priv fn change_option(mut d: Dashboard, previous: bool) {
+    match SETTINGS[d.option] {
+        .Theme => cycle_theme(mut d, previous)
+        .Background => d.appearance.background = !d.appearance.background
+        .Bands => d.appearance.bands = !d.appearance.bands
+        .Graph => d.appearance.braille = !d.appearance.braille
+    }
+}
+
+priv fn appearance_key(mut d: Dashboard, code: u32) {
+    if code == terminal.KEY_ESCAPE {
+        if d.preview is .Some(before) { d.appearance = before }
+        d.preview = .None
+    } else if code == terminal.KEY_ENTER || code == 'o' || code == terminal.KEY_F1 + 1 {
+        d.preview = .None
+    } else if code == terminal.KEY_UP {
+        d.option = (d.option + SETTINGS.len() - 1) % SETTINGS.len()
+    } else if code == terminal.KEY_DOWN || code == terminal.KEY_TAB {
+        d.option = (d.option + 1) % SETTINGS.len()
+    } else if code == terminal.KEY_LEFT || code == terminal.KEY_RIGHT || code == ' ' {
+        change_option(mut d, code == terminal.KEY_LEFT)
+    } else if code == terminal.KEY_HOME {
+        d.appearance.index = 0
+    } else if code == terminal.KEY_END {
+        d.appearance.index = d.themes.len() - 1
+    }
+}
+
+priv fn appearance_box(width: u64, height: u64) -> ui.tokens.Area {
+    let w = std.num.min(width, 62u64)
+    let h = std.num.min(height, 15u64)
+    terminal.rect((width - w) / 2, (height - h) / 2, w, h)
+}
+
+priv fn option_values(a: ui.tokens.Area) -> ui.tokens.Area {
+    let pad: u64 = if a.w < 40 { 14 } else { 20 }
+    terminal.rect(a.x.to_u64() + pad, a.y.to_u64() + 2, a.w.to_u64() - pad - 3, SETTINGS.len())
+}
+
+priv fn appearance_mouse(mut d: Dashboard, event: terminal.Event, width: u64, height: u64) {
+    let .Mouse { kind, button, col, row, .. } = event else { return }
+    let a = appearance_box(width, height)
+    if !a.contains(col.to_u64(), row.to_u64()) { return }
+    if kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN {
+        cycle_theme(mut d, kind == terminal.MOUSE_SCROLL_UP)
+    } else if kind == terminal.MOUSE_PRESS && button == 0 && a.w >= 30 && a.h >= 9 {
+        let field = option_values(a)
+        if row.to_u64() >= field.y.to_u64() && row.to_u64() < field.bottom() {
+            d.option = row.to_u64() - field.y.to_u64()
+            change_option(mut d, col.to_u64() < field.x.to_u64() + field.w.to_u64() / 2)
+        }
+    }
+}
+
+priv fn option_label(setting: Setting, d: Dashboard, ascii: bool, narrow: bool) -> (str, str) {
+    match setting {
+        .Theme => (if narrow { "Theme" } else { "Color theme" }, d.themes[d.appearance.index].name.clone())
+        .Background => (if narrow { "Background" } else { "Theme background" }, if d.appearance.background { "On" } else { "Off" })
+        .Bands => (if narrow { "Bands" } else { "Gradient bands" }, if d.appearance.bands { "On" } else { "Off" })
+        .Graph => (if narrow { "Graphs" } else { "History graphs" }, if ascii { "ASCII" } else if d.appearance.braille { "Braille" } else { "Blocks" })
+    }
+}
+
+priv fn appearance_panel(mut g: terminal.Grid, d: Dashboard, p: Palette) {
+    let a = appearance_box(g.cols, g.rows)
+    let w = a.w.to_u64()
+    let x = a.x.to_u64()
+    let y = a.y.to_u64()
+    terminal.clear_rect(mut g, a, ink(p, p.fg))
+    if w < 30 || a.h < 9 {
+        put(mut g, x, y, w, "Resize for themes / Esc cancel", bold(p, p.hi))
+        return
+    }
+    frame(mut g, a, p, p.hi, "Appearance", "${d.appearance.index + 1}/${d.themes.len()}")
+    let field = option_values(a)
+    let start = field.x.to_u64()
+    let span = field.w.to_u64()
+    for i in 0..SETTINGS.len() {
+        let (label, value) = option_label(SETTINGS[i], d, g.glyphs is .Ascii, w < 40)
+        let cy = field.y.to_u64() + i
+        let selected = i == d.option
+        let style = if selected { selection(p) } else { ink(p, p.fg) }
+        if selected { terminal.clear_rect(mut g, terminal.rect(x + 2, cy, w - 4, 1), style) }
+        put(mut g, x + 3, cy, 16, label, style)
+        let display = ui.tokens.fit(value, span - 4, .Middle)
+        let highlight = if selected { style } else { bold(p, p.title) }
+        if !(SETTINGS[i] is .Graph && g.glyphs is .Ascii) {
+            put(mut g, start, cy, 1, "‹", highlight)
+            put(mut g, start + span - 1, cy, 1, "›", highlight)
+        }
+        put(mut g, start + (span - display.str_width()) / 2, cy, span, display, highlight)
+    }
+    if a.h >= 14 {
+        terminal.hline(mut g, x + 2, y + 6, w - 4, .Single, ink(p, p.line))
+        let samples = [("CPU", p.cpu), ("Memory", p.used), ("Download", p.download), ("Upload", p.upload), ("Process", p.process)]
+        for i in 0..samples.len() {
+            let row = y + 7 + i
+            put(mut g, x + 3, row, 9, samples[i].0, muted(p))
+            meter(mut g, x + 13, row, w - 16, 1000, samples[i].1, p)
+        }
+    }
+    let hint = if w >= 52 { "↑↓ option   ←→ change   Enter apply   Esc cancel" } else { "←→ edit  Enter OK  Esc undo" }
+    put(mut g, x + (w - hint.str_width()) / 2, a.bottom() - 2, w - 2, hint, ink(p, p.title))
+}
