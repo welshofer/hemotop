@@ -1,0 +1,220 @@
+namespace hemotop
+
+priv const MIN_MS: u64 = 100
+priv const MAX_MS: u64 = 86_400_000
+priv const HISTORY: u64 = 1024
+priv const PRESETS: [[bool; 4]; 4] = [
+    [true, true, true, true], [true, false, false, true],
+    [true, true, true, false], [true, false, true, false]
+]
+
+// Percentages are tenths of one percent; kernel counters are always cumulative.
+priv fn percent(part: u64, whole: u64) -> u64 {
+    std.sys.telemetry_mul_div(part, 1000, whole)
+}
+
+priv fn bytes_per_second(before: u64, after: u64, ns: u64) -> u64 {
+    std.sys.telemetry_mul_div(std.u64.saturating_sub(after, before), 1_000_000_000, ns)
+}
+
+priv struct History {
+    priv samples: std.VecDeque<u64> = std.VecDeque.new()
+}
+
+priv fn History.add(mut h: History, value: u64) {
+    if h.samples.len() == HISTORY { let _ = h.samples.pop_front() }
+    h.samples.push_back(value)
+}
+
+priv fn recent(h: History, ago: u64) -> u64 {
+    if ago >= h.samples.len() { return 0 }
+    let .Some(n) = h.samples.get(h.samples.len() - 1 - ago) else { return 0 }
+    n
+}
+
+priv fn peak(h: History, width: u64) -> u64 {
+    let high: u64 = 0
+    for i in 0..std.num.min(width, h.samples.len()) { high = std.num.max(high, recent(h, i)) }
+    high
+}
+
+@derive(Copy)
+priv struct Usage {
+    priv busy: u64 = 0
+    priv user: u64 = 0
+    priv system: u64 = 0
+}
+
+priv fn cpu_usage(old: Vec<Core>, mut new: Vec<Core>) -> Usage {
+    let user: u64 = 0
+    let system: u64 = 0
+    let total: u64 = 0
+    for i in 0..std.num.min(old.len(), new.len()) {
+        let a = old[i]
+        let b = new[i]
+        if a.id != b.id || b.user < a.user || b.system < a.system || b.idle < a.idle { continue }
+        let u = b.user - a.user
+        let k = b.system - a.system
+        let ticks = u + k + (b.idle - a.idle)
+        new[i].busy = percent(u + k, ticks)
+        user += u
+        system += k
+        total += ticks
+    }
+    Usage { busy: percent(user + system, total), user: percent(user, total), system: percent(system, total) }
+}
+
+priv fn process_rates(old: Vec<Process>, mut new: Vec<Process>, elapsed: u64) {
+    let before: Map<u64, (u64, u64)> = Map.with_capacity(old.len())
+    for p in old {
+        if !p.restricted { before.insert(p.pid, (p.start, p.cpu_ns)) }
+    }
+    for p in mut new {
+        if !p.restricted && before.get_cloned(p.pid) is .Some(last) && last.0 == p.start {
+            p.cpu = percent(std.u64.saturating_sub(p.cpu_ns, last.1), elapsed)
+        }
+    }
+}
+
+priv fn disk_rates(old: Map<str, DiskIO>, new: Map<str, DiskIO>, elapsed: u64) -> Option<DiskIO> {
+    let sum = DiskIO {}
+    let matched = false
+    // Difference each device before summing; mounting a disk must not create a traffic spike.
+    for id in new.keys_view() {
+        let .Some(a) = old.get_cloned(id) else { continue }
+        let .Some(b) = new.get_cloned(id) else { continue }
+        sum.read = std.u64.saturating_add(sum.read, bytes_per_second(a.read, b.read, elapsed))
+        sum.written = std.u64.saturating_add(sum.written, bytes_per_second(a.written, b.written, elapsed))
+        matched = true
+    }
+    if matched { .Some(sum) } else { .None }
+}
+
+priv struct Traffic {
+    priv index: Option<u64> = .None
+    priv down: History = History {}
+    priv up: History = History {}
+    priv baseline: Option<(u64, u64)> = .None
+    priv synced: bool = true
+}
+
+priv fn Traffic.select(mut t: Traffic, index: Option<u64>) {
+    t.index = index
+    t.baseline = .None
+    t.down.samples.clear()
+    t.up.samples.clear()
+}
+
+priv fn Traffic.update(mut t: Traffic, old: Vec<Link>, mut new: Vec<Link>, elapsed: u64) {
+    let selected = if t.index is .Some(i) && i < old.len() { old[i].name.clone() } else { "" }
+    let same: Option<u64> = .None
+    let highest: u64 = 0
+    let busiest: Option<u64> = .None
+    for i in 0..new.len() {
+        if new[i].name == selected { same = .Some(i) }
+        let bytes = std.u64.saturating_add(new[i].received, new[i].sent)
+        if busiest.is_none() || bytes > highest { highest = bytes; busiest = .Some(i) }
+        for prev in old {
+            if prev.name != new[i].name { continue }
+            new[i].down = bytes_per_second(prev.received, new[i].received, elapsed)
+            new[i].up = bytes_per_second(prev.sent, new[i].sent, elapsed)
+            break
+        }
+    }
+    if same.is_some() { t.index = same } else { t.select(busiest) }
+    if t.index is .Some(i) {
+        let link = new[i]
+        if t.baseline is .Some(b) && (link.received < b.0 || link.sent < b.1) { t.baseline = .None }
+        t.down.add(link.down)
+        t.up.add(link.up)
+    }
+}
+
+priv struct Dashboard {
+    priv model: str = "CPU"
+    priv sample: Sample = Sample {}
+    priv cpu: Usage = Usage {}
+    priv trend: History = History {}
+    priv ram: History = History {}
+    priv io: Option<DiskIO> = .None
+    priv reads: History = History {}
+    priv writes: History = History {}
+    priv traffic: Traffic = Traffic {}
+    priv table: Table = Table {}
+    priv process_at: u64 = 0
+    priv interval: u64 = 2000
+    priv panels: [bool; 4] = [true; 4]
+    priv preset: u64 = 0
+    priv disk: bool = true
+    priv io_view: bool = false
+    priv help: bool = false
+    priv light: bool = false
+}
+
+priv fn sampling_processes(d: Dashboard) -> bool { d.panels[3] && !d.table.paused }
+
+priv fn refresh(mut d: Dashboard, move next: Sample) {
+    let elapsed = std.u64.saturating_sub(next.at, d.sample.at)
+    d.cpu = cpu_usage(d.sample.cores, mut next.cores)
+    d.trend.add(d.cpu.busy)
+    d.ram.add(percent(next.ram.used, next.ram.total))
+    d.io = disk_rates(d.sample.drives, next.drives, elapsed)
+    if d.io is .Some(io) {
+        d.reads.add(io.read)
+        d.writes.add(io.written)
+    } else {
+        d.reads.samples.clear()
+        d.writes.samples.clear()
+    }
+    d.traffic.update(d.sample.links, mut next.links, elapsed)
+    if !sampling_processes(d) {
+        next.processes = std.mem.take(mut d.sample.processes)
+    } else {
+        process_rates(d.sample.processes, mut next.processes, std.u64.saturating_sub(next.at, d.process_at))
+        d.process_at = next.at
+        arrange(mut d.table, next.processes)
+    }
+    d.sample = move next
+}
+
+priv fn key(mut d: Dashboard, code: u32, page: u64) -> bool {
+    if d.table.editing {
+        edit_filter(mut d.table, code, d.sample.processes)
+        return false
+    }
+    if code == 'q' { return true }
+    if d.help {
+        d.help = false
+    } else if code == '?' || code == 'h' || code == terminal.KEY_F1 {
+        d.help = true
+    } else if code == 'p' || code == 'P' {
+        let step = if code == 'p' { 1u64 } else { PRESETS.len() - 1 }
+        d.preset = (d.preset + step) % PRESETS.len()
+        d.panels = PRESETS[d.preset]
+    } else if code >= '1' && code <= '4' {
+        let box = (code - '1').to_u64()
+        d.panels[box] = !d.panels[box]
+    } else if code == '+' || code == '=' {
+        d.interval = std.num.min(MAX_MS, d.interval + 100)
+    } else if code == '-' {
+        d.interval = std.num.max(MIN_MS, d.interval - 100)
+    } else if code == 'd' {
+        d.disk = !d.disk
+        d.io_view = false
+    } else if code == 'i' {
+        d.disk = true
+        d.io_view = !d.io_view
+    } else if code == 'y' {
+        d.traffic.synced = !d.traffic.synced
+    } else if (code == 'b' || code == 'n') && d.traffic.index is .Some(i) && d.sample.links.len() > 1 {
+        let n = d.sample.links.len()
+        let step = if code == 'b' { n - 1 } else { 1 }
+        d.traffic.select(.Some((i + step) % n))
+    } else if code == 'z' && d.traffic.index is .Some(i) {
+        let link = d.sample.links[i]
+        d.traffic.baseline = if d.traffic.baseline.is_some() { .None } else { .Some((link.received, link.sent)) }
+    } else if d.panels[3] {
+        table_key(mut d.table, code, d.sample.processes, page)
+    }
+    false
+}

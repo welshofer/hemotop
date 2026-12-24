@@ -1,0 +1,54 @@
+namespace hemotop
+
+test "procfs CPU ignores guest double counts and groups idle with iowait" {
+    let .Some(c) = linux_core("cpu12  31 2 11 40 5 1 2 3 17 1") else { assert false; return }
+    assert c.id == 12 && c.user == 33 && c.system == 17 && c.idle == 45
+    assert linux_core("cpu0 89 3").is_none()
+    let s = Sample {}
+    linux_memory(mut s, "MemTotal: 2048 kB\nMemAvailable: 512 kB\nCached: 22 kB\nSwapTotal: 500 kB\nSwapFree: 340 kB\n")?
+    assert s.ram.used == 1536 * 1024 && s.cached == 22 * 1024
+    assert s.swap is .Some(space) && space.used == 160 * 1024
+    assert (try linux_memory(mut s, "MemFree: 123 kB")).is_err()
+}
+
+test "Linux process names do not shift stat fields or inject terminal escapes" {
+    let stat = "75 (a ) b\u{1b}[2J) S 4 5 6 7 8 9 10 11 12 13 42 5 16 17 18 19 3 0 4200 99 16 25"
+    let .Some(p) = linux_process(stat, "Name:\ta\nUid:\t500\t501\t501\t501\n", 60, 100, 4096) else {
+        assert false
+        return
+    }
+    assert p.name.starts_with("a ) b") && !terminal.has_term_hazard(p.name)
+    assert p.pid == 75 && p.parent == 4 && p.uid == 501 && p.threads == 3
+    assert p.cpu_ns == 470_000_000 && p.age == 18 && p.rss == 65536
+    assert linux_process("75 (bad) S", "Uid: 501 501", 60, 100, 4096).is_none()
+}
+
+test "network backends preserve 64-bit byte counters and skip malformed records" {
+    let links = linux_links("lo: 1 2 3 4 5 6 7 8 9\n en0: 5000000000 2 3 4 5 6 7 8 1234 10\nbad: 1\n")
+    assert links.len() == 1 && links[0].name == "en0"
+    let b = std.bytes.Bytes.new()
+    b.push_str("en0")
+    for _ in 3..180 { b.push_byte(0) }
+    b.put_u32_le(20, 0x41)
+    b.put_u64_le(116, 5_000_000_000)
+    b.put_u64_le(124, 1234)
+    assert decode_interfaces(b.view_of()[0..179]).is_empty()
+    let mac = decode_interfaces(b.view_of())
+    assert mac.len() == 1 && mac[0].name == links[0].name
+    assert mac[0].received == links[0].received && mac[0].sent == links[0].sent
+}
+
+test "live counters include this process without a shell or elevated permissions" {
+    provide { Posix, Darwin, std.Unsafe, std.sys.SystemFs, std.sys.Clock.Live } {
+        provide { Live } {
+            let users: Map<u32, str> = Map.new()
+            let s = Metrics.read(mut users, true)?
+            assert !s.cores.is_empty() && s.ram.total > 0 && s.ram.used <= s.ram.total
+            let pid = std.os.current_pid().to_u64()
+            let found = for p in s.processes {
+                if p.pid == pid && p.rss > 0 && p.threads > 0 { break true }
+            } else { false }
+            assert found
+        }
+    }
+}

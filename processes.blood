@@ -1,0 +1,204 @@
+namespace hemotop
+
+@derive(Copy, Eq)
+priv enum Sort { Pid, Name, Threads, User, Memory, Cpu }
+
+priv const COLUMNS: [Sort; 6] = [.Pid, .Name, .Threads, .User, .Memory, .Cpu]
+
+priv fn sort_label(key: Sort) -> str {
+    match key {
+        .Pid => "pid", .Name => "program", .Threads => "threads"
+        .User => "user", .Memory => "memory", .Cpu => "cpu"
+    }
+}
+
+priv fn descending(key: Sort) -> bool { key is .Threads | .Memory | .Cpu }
+
+priv fn compare(a: Process, b: Process, key: Sort, reverse: bool) -> Ordering {
+    if descending(key) && a.restricted != b.restricted {
+        return if a.restricted { .Greater } else { .Less }
+    }
+    let cmp = match key {
+        .Pid => a.pid.cmp(b.pid)
+        .Name => a.name.cmp(b.name)
+        .Threads => a.threads.cmp(b.threads)
+        .User => a.user.cmp(b.user)
+        .Memory => a.rss.cmp(b.rss)
+        .Cpu => a.cpu.cmp(b.cpu)
+    }
+    if cmp is .Equal { return a.pid.cmp(b.pid) }
+    if descending(key) != reverse { cmp.reverse() } else { cmp }
+}
+
+@derive(Copy)
+priv struct Line {
+    priv row: u64
+    priv depth: u64 = 0
+    priv branch: bool = false
+    priv collapsed: bool = false
+}
+
+priv fn tree(rows: Vec<Process>, sorted: Vec<Line>, folded: Map<u64, u64>) -> Vec<Line> {
+    let by_pid: Map<u64, u64> = Map.with_capacity(sorted.len())
+    for line in sorted { by_pid.insert(rows[line.row].pid, line.row) }
+    let children: Vec<Vec<u64>> = Vec.filled(rows.len(), [])
+    let stack: Vec<Line> = []
+    // Push siblings in reverse sort order. Only older parents can own a child;
+    // break equal-start ties by PID to avoid cycles in a racing process snapshot.
+    for i in 0..sorted.len() {
+        let line = sorted[sorted.len() - 1 - i]
+        let p = rows[line.row]
+        if by_pid.get_cloned(p.parent) is .Some(j) &&
+            (rows[j].start < p.start || (rows[j].start == p.start && p.parent < p.pid)) {
+            children[j].push(line.row)
+        } else {
+            stack.push(line)
+        }
+    }
+    let out: Vec<Line> = Vec.with_capacity(sorted.len())
+    while (try stack.pop()) is .Ok(line) {
+        let p = rows[line.row]
+        let branch = !children[line.row].is_empty()
+        let collapsed = branch && folded.get_cloned(p.pid) == .Some(p.start)
+        out.push(Line { branch, collapsed, ..line })
+        if collapsed { continue }
+        for i in children[line.row] { stack.push(Line { row: i, depth: line.depth + 1 }) }
+    }
+    out
+}
+
+priv struct Table {
+    priv lines: Vec<Line> = []
+    priv cursor: u64 = 0
+    priv offset: u64 = 0
+    priv pinned: Option<(u64, u64)> = .None
+    priv details: bool = false
+    priv sort: Sort = .Cpu
+    priv reverse: bool = false
+    priv as_tree: bool = false
+    priv folded: Map<u64, u64> = Map.new()
+    priv paused: bool = false
+    priv per_core: bool = false
+    priv mem_percent: bool = false
+    priv filter: str = ""
+    priv editing: bool = false
+    priv previous: str = ""
+}
+
+priv fn Table.unpin(mut t: Table) {
+    t.pinned = .None
+    t.cursor = 0
+    t.offset = 0
+    t.details = false
+}
+
+priv fn arrange(mut t: Table, rows: Vec<Process>) {
+    let lines: Vec<Line> = Vec.with_capacity(rows.len())
+    let pid = (try std.num.parse_u64(t.filter)).ok()
+    for i in 0..rows.len() {
+        let p = rows[i]
+        if t.filter.is_empty() || pid == .Some(p.pid)
+            || (try std.text.find_fold_from(p.name, t.filter, 0)).is_ok()
+            || (try std.text.find_fold_from(p.user, t.filter, 0)).is_ok() {
+            lines.push(Line { row: i })
+        }
+    }
+    lines.sort_by { a, b => compare(rows[a.row], rows[b.row], t.sort, t.reverse) }
+    t.lines = if t.as_tree { tree(rows, lines, t.folded) } else { move lines }
+    if t.pinned is .Some(id) {
+        for i in 0..t.lines.len() {
+            let p = rows[t.lines[i].row]
+            if p.pid == id.0 && p.start == id.1 { t.cursor = i; return }
+        }
+        t.unpin()
+    }
+}
+
+priv fn toggle_branch(mut t: Table, rows: Vec<Process>) {
+    if t.lines.is_empty() || !t.lines[t.cursor].branch { return }
+    let line = t.lines[t.cursor]
+    let p = rows[line.row]
+    select_row(mut t, rows, t.cursor)
+    if line.collapsed { let _ = t.folded.remove(p.pid) }
+    else { t.folded.insert(p.pid, p.start) }
+}
+
+priv fn follow(mut t: Table, page: u64) {
+    let size = std.num.max(1u64, page)
+    let low = std.u64.saturating_sub(t.cursor + 1, size)
+    let high = std.num.min(t.cursor, std.u64.saturating_sub(t.lines.len(), size))
+    t.offset = std.num.clamp(t.offset, low, high)
+}
+
+priv fn select_row(mut t: Table, rows: Vec<Process>, at: u64) {
+    if t.lines.is_empty() { return }
+    t.cursor = std.num.min(at, t.lines.len() - 1)
+    let p = rows[t.lines[t.cursor].row]
+    t.pinned = .Some((p.pid, p.start))
+}
+
+priv fn edit_filter(mut t: Table, key: u32, rows: Vec<Process>) {
+    if key == terminal.KEY_ENTER || key == terminal.KEY_ESCAPE {
+        if key == terminal.KEY_ESCAPE { t.filter = std.mem.take(mut t.previous) }
+        else { t.previous = "" }
+        t.editing = false
+    } else if key == terminal.KEY_BACKSPACE {
+        let cut = std.text.prev_grapheme_bytes(t.filter, t.filter.len())
+        t.filter = t.filter[0..cut].clone()
+    } else if key == terminal.KEY_DELETE {
+        t.filter = ""
+    } else if (key < 0xe000 || key > 0xf8ff) && !terminal.is_term_hazard(key)
+        && std.text.Char.check(key) is .Some(ch) {
+        t.filter.push_char(ch)
+    } else { return }
+    arrange(mut t, rows)
+}
+
+priv fn table_key(mut t: Table, key: u32, rows: Vec<Process>, page: u64) {
+    if key == terminal.KEY_UP || key == terminal.KEY_PAGE_UP || key == terminal.KEY_HOME {
+        let count = if key == terminal.KEY_HOME { t.lines.len() } else if key == terminal.KEY_UP { 1 } else { page }
+        select_row(mut t, rows, std.u64.saturating_sub(t.cursor, count))
+    } else if key == terminal.KEY_DOWN || key == terminal.KEY_PAGE_DOWN || key == terminal.KEY_END {
+        let count = if key == terminal.KEY_END { t.lines.len() } else if key == terminal.KEY_DOWN {
+            if t.pinned.is_none() { 0 } else { 1 }
+        } else { page }
+        select_row(mut t, rows, t.cursor + count)
+    } else if key == terminal.KEY_ENTER && !t.lines.is_empty() {
+        select_row(mut t, rows, t.cursor)
+        t.details = !t.details
+    } else if key == terminal.KEY_ESCAPE {
+        if t.details { t.details = false }
+        else if t.pinned.is_some() { t.unpin() }
+        else { t.filter = ""; arrange(mut t, rows) }
+    } else if key == 'u' { t.paused = !t.paused }
+    else if key == 'c' { t.per_core = !t.per_core }
+    else if key == '%' { t.mem_percent = !t.mem_percent }
+    else if key == 'f' || key == '/' {
+        t.previous = t.filter.clone()
+        t.editing = true
+    } else {
+        if key == terminal.KEY_LEFT || key == terminal.KEY_RIGHT {
+            let step = if key == terminal.KEY_LEFT { COLUMNS.len() - 1 } else { 1 }
+            for i in 0..COLUMNS.len() {
+                if t.sort == COLUMNS[i] { t.sort = COLUMNS[(i + step) % COLUMNS.len()]; break }
+            }
+            t.reverse = false
+        } else if key == 'r' { t.reverse = !t.reverse }
+        else if key == 'e' { t.as_tree = !t.as_tree }
+        else if key == ' ' && t.as_tree { toggle_branch(mut t, rows) }
+        else if key == 'E' && t.as_tree {
+            if t.folded.is_empty() {
+                for line in t.lines {
+                    if line.branch {
+                        let p = rows[line.row]
+                        t.folded.insert(p.pid, p.start)
+                    }
+                }
+            } else { t.folded.clear() }
+        }
+        else if key == terminal.KEY_DELETE { t.filter = "" }
+        else { return }
+        arrange(mut t, rows)
+    }
+    follow(mut t, page)
+}

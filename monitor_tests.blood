@@ -1,0 +1,119 @@
+namespace hemotop
+
+priv fn reading(second: u64) -> Sample {
+    Sample {
+        at: second * 1_000_000_000
+        cores: [
+            Core { id: 0, user: second * 20, system: second * 10, idle: second * 70 }
+            Core { id: 1, user: second * 10, system: 0, idle: second * 90 }
+        ]
+        ram: Space { used: 3 * 1024 * 1024, total: 8 * 1024 * 1024 }
+        disk: .Some(Space { used: 12345678, total: 98765432 })
+        load: "1.20  1.34  0.93", uptime: 3600 + second
+        links: [
+            Link { name: "en0", received: 10000 * second, sent: 30 * second }
+            Link { name: "vpn", received: 120 * second, sent: 7 * second }
+        ]
+        processes: [
+            Process { pid: 10, name: "Parent", user: "alice", start: 5, rss: 102400, threads: 2 }
+            Process { pid: 20, parent: 10, user: "bob", name: "Child", start: 6,
+                      rss: 1000, threads: 1, cpu_ns: 500_000_000 * second }
+        ]
+    }
+}
+
+priv fn dashboard() -> Dashboard {
+    let d = Dashboard { model: "Test CPU", sample: reading(1), process_at: 1_000_000_000 }
+    refresh(mut d, reading(3))
+    d
+}
+
+test "CPU and transfer rates use elapsed counters and tolerate resets and reused PIDs" {
+    let d = dashboard()
+    assert d.cpu.busy == 200 && d.sample.cores[0].busy == 300 && d.sample.cores[1].busy == 100
+    assert d.sample.processes[1].cpu == 500
+    assert recent(d.traffic.down, 0) == 10000 && recent(d.traffic.up, 0) == 30
+    let _ = key(mut d, terminal.KEY_ENTER, 5)
+    let next = reading(4)
+    next.processes[1].start = 99
+    next.links[0].received = 0
+    next.links.reverse()
+    refresh(mut d, move next)
+    assert d.sample.processes[1].cpu == 0 && !d.table.details && d.table.pinned.is_none()
+    assert d.traffic.index == .Some(1u64) && recent(d.traffic.down, 0) == 0 && peak(d.traffic.down, 2) == 10000
+    let _ = key(mut d, 'n', 5)
+    assert d.traffic.index == .Some(0u64) && d.traffic.down.samples.is_empty()
+    assert bytes_per_second(1, 100, 0) == 0
+}
+
+test "first refresh picks the busiest interface instead of the first in kernel order" {
+    let first = reading(1)
+    first.links.reverse()
+    let d = Dashboard { sample: first }
+    let next = reading(2)
+    next.links.reverse()
+    refresh(mut d, move next)
+    assert d.traffic.index == .Some(1u64) && recent(d.traffic.down, 0) == 10000
+}
+
+test "sorting and tree changes follow selection; filter edits cancel, commit or clear" {
+    let d = dashboard()
+    let _ = key(mut d, terminal.KEY_DOWN, 1)
+    assert d.table.pinned == .Some((20u64, 6u64))
+    let _ = key(mut d, terminal.KEY_LEFT, 1)
+    assert d.table.sort == .Memory && d.table.offset == 1
+    let _ = key(mut d, 'r', 1)
+    assert d.table.cursor == 0 && d.table.offset == 0
+    let _ = key(mut d, 'e', 1)
+    assert d.table.cursor == 1 && d.table.lines[1].depth == 1
+    for ch in "/BoB".chars() { let _ = key(mut d, ch, 1) }
+    assert d.table.lines.len() == 1 && d.table.lines[0].row == 1
+    let _ = key(mut d, terminal.KEY_ENTER, 1)
+    let _ = key(mut d, 'f', 1)
+    assert !key(mut d, 'q', 1) && d.table.lines.is_empty()
+    let _ = key(mut d, terminal.KEY_ESCAPE, 1)
+    assert d.table.filter == "BoB" && d.table.lines.len() == 1
+    let _ = key(mut d, terminal.KEY_DELETE, 1)
+    assert d.table.lines.len() == 2
+}
+
+test "pausing processes leaves live graphs running and resumes over the full sample gap" {
+    let d = dashboard()
+    let _ = key(mut d, 'u', 3)
+    let next = reading(4)
+    next.processes.clear()
+    refresh(mut d, move next)
+    assert d.sample.processes.len() == 2 && d.process_at == 3_000_000_000
+    assert d.trend.samples.len() == 2 && d.sample.links[0].received == 40000
+    let _ = key(mut d, 'u', 3)
+    refresh(mut d, reading(5))
+    assert d.sample.processes[1].cpu == 500
+}
+
+test "disk rates ignore hotplug changes and reset counters instead of inventing spikes" {
+    let d = dashboard()
+    d.sample.drives.insert("base", DiskIO { read: 2048, written: 1024 })
+    d.sample.drives.insert("gone", DiskIO { read: 1048576 })
+    let next = reading(5)
+    let .Some(io) = linux_drive("1 0 8 0 1 0 1 0 0 0 0") else { assert false; return }
+    next.drives.insert("base", io)
+    next.drives.insert("new", DiskIO { written: 999999999 })
+    refresh(mut d, move next)
+    assert d.io is .Some(rates) && rates.read == 1024 && rates.written == 0
+    let _ = key(mut d, 'i', 5)
+    let frame = snapshot(mut d, false)
+    assert frame.contains("DISK I/O") && frame.contains("Read 1K/s") && frame.contains("Write 0B/s")
+}
+
+test "folds survive a refresh but do not follow a recycled parent PID" {
+    let d = dashboard()
+    for ch in "e ".chars() { let _ = key(mut d, ch, 4) }
+    refresh(mut d, reading(4))
+    assert d.table.lines.len() == 1 && d.table.lines[0].collapsed
+    let next = reading(5)
+    next.processes[0].start = 7
+    next.processes[1].start = 8
+    refresh(mut d, move next)
+    assert d.table.lines.len() == 2 && !d.table.lines[0].collapsed
+    assert d.table.pinned.is_none()
+}

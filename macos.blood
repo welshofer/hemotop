@@ -1,0 +1,246 @@
+namespace hemotop
+
+@repr(C) @derive(Copy)
+priv struct Timebase { priv numer: u32 = 0, priv denom: u32 = 0 }
+
+@target(os: "macos")
+priv extern service Darwin {
+    fn host() -> u32 = "mach_host_self"
+    fn task() -> u32 = "task_self_trap"
+    fn release(task: u32, port: u32) -> i32 = "mach_port_deallocate"
+    fn unmap(task: u32, address: u64, size: u64) -> i32 = "vm_deallocate"
+    fn cpu(host: u32, flavor: i32, mut cores: u32, mut data: Option<std.ffi.Ptr<u32>>, mut count: u32) -> i32 = "host_processor_info"
+    fn vm(host: u32, flavor: i32, @ptr mut data: [u32], mut count: u32) -> i32 = "host_statistics64"
+    fn timebase(mut tb: Timebase) -> i32 = "mach_timebase_info"
+    fn value(name: std.ffi.CStr, @ptr mut bytes: [u8], mut size: u64, newp: u64, newlen: u64) -> i32 = "sysctlbyname"
+    fn sysctl(@ptr mut mib: [i32], n: u32, @ptr mut bytes: Option<[u8]>, mut size: u64, newp: u64, newlen: u64) -> i32 fails { std.os.Errno } = "sysctl"
+    fn pids(@ptr mut out: [i32], size: i32) -> i32 = "proc_listallpids"
+    fn info(pid: i32, flavor: i32, arg: u64, @ptr mut buf: [u8], size: i32) -> i32 = "proc_pidinfo"
+    fn matching(name: std.ffi.CStr) -> u64 = "IOServiceMatching"
+    fn services(port: u32, matching: u64, mut iterator: u32) -> i32 = "IOServiceGetMatchingServices"
+    fn next(iterator: u32) -> u32 = "IOIteratorNext"
+    fn drop_object(obj: u32) -> i32 = "IOObjectRelease"
+    fn registry_id(obj: u32, mut id: u64) -> i32 = "IORegistryEntryGetRegistryEntryID"
+    fn property(obj: u32, key: u64, allocator: u64, options: u32) -> u64 = "IORegistryEntryCreateCFProperty"
+    fn cf_string(allocator: u64, text: std.ffi.CStr, encoding: u32) -> u64 = "CFStringCreateWithCString"
+    fn cf_type(value: u64) -> u64 = "CFGetTypeID"
+    fn dict_type() -> u64 = "CFDictionaryGetTypeID"
+    fn value_for_key(dict: u64, key: u64) -> u64 = "CFDictionaryGetValue"
+    fn number_type() -> u64 = "CFNumberGetTypeID"
+    fn number(value: u64, kind: i64, mut out: i64) -> u8 = "CFNumberGetValue"
+    fn cf_release(value: u64) = "CFRelease"
+}
+
+// Blood prunes platform-only foreign calls inside the function that makes them.
+priv fn mac_value(name: std.ffi.CStr, min_size: u64) -> Option<Vec<u8>> needs { Darwin } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let buf = Vec.zeroed_u8(256)
+    let size = buf.len()
+    let data = buf.view_of_mut()
+    if Darwin.value(name, mut data, mut size, 0, 0) != 0 || size < min_size || size > buf.len() {
+        return .None
+    }
+    buf.truncate(size)
+    .Some(buf)
+}
+
+priv fn mac_cores(host: u32, task: u32) -> Vec<Core> needs { Darwin, std.Unsafe } fails { ReadError } {
+    if !(std.os.target() is .MacOs) { fail ReadError { message: "Mach requires macOS" } }
+    let cores: u32 = 0
+    let count: u32 = 0
+    let result: Option<std.ffi.Ptr<u32>> = .None
+    // PROCESSOR_CPU_LOAD_INFO returns a Mach-owned array of four natural_t per CPU.
+    if Darwin.cpu(host, 2, mut cores, mut result, mut count) != 0 {
+        fail ReadError { message: "host_processor_info failed" }
+    }
+    let .Some(ticks) = result else { fail ReadError { message: "missing CPU counters" } }
+    defer { let _ = Darwin.unmap(task, ticks.raw(), count.to_u64() * 4) }
+    if count.to_u64() != cores.to_u64() * 4 { fail ReadError { message: "invalid CPU counters" } }
+    let out: Vec<Core> = Vec.with_capacity(cores.to_u64())
+    for id in 0..cores.to_u64() {
+        let i = id * 4
+        out.push(Core {
+            id, user: ticks.read_at(i).to_u64() + ticks.read_at(i + 3).to_u64()
+            system: ticks.read_at(i + 1).to_u64(), idle: ticks.read_at(i + 2).to_u64()
+        })
+    }
+    out
+}
+
+priv fn mac_memory(mut s: Sample, host: u32, page: u64) needs { Darwin } fails { ReadError } {
+    if !(std.os.target() is .MacOs) { fail ReadError { message: "Mach requires macOS" } }
+    let .Some(ram) = mac_value(c"hw.memsize", 8) else { fail ReadError { message: "hw.memsize unavailable" } }
+    // HOST_VM_INFO64, revision 1. Like btop, count active + wired as used, file-backed as cached.
+    let vm = [0u32; 38]
+    let words: u32 = 38
+    if Darwin.vm(host, 4, mut vm, mut words) != 0 || words < 35 {
+        fail ReadError { message: "host_statistics64 failed" }
+    }
+    let total = std.bytes.load_u64_le(ram, 0)
+    let used = (vm[1].to_u64() + vm[3].to_u64()) * page
+    s.ram = Space { used: std.num.min(used, total), total }
+    s.cached = vm[34].to_u64() * page
+    if mac_value(c"vm.swapusage", 24) is .Some(swap) {
+        s.swap = .Some(Space { total: std.bytes.load_u64_le(swap, 0), used: std.bytes.load_u64_le(swap, 16) })
+    }
+}
+
+priv fn decode_interfaces(bytes: [u8]) -> Vec<Link> {
+    // net/if_mib.h: ifmibdata has a 52-byte prefix and a 128-byte if_data64.
+    // Unlike the routing snapshot, this table preserves counters above 4 GiB.
+    let stride: u64 = 180
+    let links: Vec<Link> = []
+    if bytes.len() % stride != 0 { return links }
+    for i in 0..bytes.len() / stride {
+        let row = bytes[i * stride..(i + 1) * stride]
+        let flags = std.bytes.load_u32_le(row, 20)
+        if (flags & 0x49) != 0x41 || row[0] == 0 { continue } // up, running, not loopback
+        links.push(Link {
+            name: c_name(row[0..16])
+            received: std.bytes.load_u64_le(row, 116), sent: std.bytes.load_u64_le(row, 124)
+        })
+    }
+    links
+}
+
+priv fn mac_links() -> Vec<Link> needs { Darwin } {
+    if !(std.os.target() is .MacOs) { return [] }
+    let mib: [i32; 6] = [4, 18, 0, 3, 0, 1] // CTL_NET, PF_LINK, NETLINK_GENERIC, IFMIB_IFALLDATA, 0, IFDATA_GENERAL
+    // The set of interfaces can grow between the size query and the actual read.
+    for _ in 0..3 {
+        try {
+            let size: u64 = 0
+            let probe: Option<[u8]> = .None
+            let _ = Darwin.sysctl(mut mib, 6, mut probe, mut size, 0, 0)?
+            if size == 0 || size > 4 * 1024 * 1024 { return [] }
+            let bytes = Vec.zeroed_u8(size)
+            let data: Option<[u8]> = .Some(bytes.view_of_mut())
+            let _ = Darwin.sysctl(mut mib, 6, mut data, mut size, 0, 0)?
+            if size <= bytes.len() { return decode_interfaces(bytes.view_of()[0..size]) }
+        } catch {
+            std.os.Errno { code } => if code != std.os.ENOMEM { return [] }
+        }
+    }
+    []
+}
+
+priv fn disk_bytes(stats: u64, key: u64) -> Option<u64> needs { Darwin } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let value = Darwin.value_for_key(stats, key)
+    if value == 0 || Darwin.cf_type(value) != Darwin.number_type() { return .None }
+    let bytes: i64 = 0
+    if Darwin.number(value, 4, mut bytes) == 0 || bytes < 0 { return .None }
+    .Some(bytes.to_u64())
+}
+
+priv fn mac_drives() -> Map<str, DiskIO> needs { Darwin } {
+    let drives: Map<str, DiskIO> = Map.new()
+    if !(std.os.target() is .MacOs) { return drives }
+    let matching = Darwin.matching(c"IOBlockStorageDriver")
+    let iterator: u32 = 0
+    // IOServiceGetMatchingServices consumes the matching dictionary, even on failure.
+    if matching == 0 || Darwin.services(0, matching, mut iterator) != 0 { return drives }
+    defer { let _ = Darwin.drop_object(iterator) }
+    let key = Darwin.cf_string(0, c"Statistics", 0x08000100)
+    let reads = Darwin.cf_string(0, c"Bytes (Read)", 0x08000100)
+    let writes = Darwin.cf_string(0, c"Bytes (Write)", 0x08000100)
+    defer {
+        if writes != 0 { Darwin.cf_release(writes) }
+        if reads != 0 { Darwin.cf_release(reads) }
+        if key != 0 { Darwin.cf_release(key) }
+    }
+    if key == 0 || reads == 0 || writes == 0 { return drives }
+    loop {
+        let obj = Darwin.next(iterator)
+        if obj == 0 { break }
+        defer { let _ = Darwin.drop_object(obj) }
+        let id: u64 = 0
+        if Darwin.registry_id(obj, mut id) != 0 { continue }
+        let stats = Darwin.property(obj, key, 0, 0)
+        if stats == 0 { continue }
+        defer Darwin.cf_release(stats)
+        if Darwin.cf_type(stats) != Darwin.dict_type() { continue }
+        if disk_bytes(stats, reads) is .Some(read) && disk_bytes(stats, writes) is .Some(written) {
+            drives.insert("$id", DiskIO { read, written })
+        }
+    }
+    drives
+}
+
+priv fn mac_pids() -> Vec<i32> needs { Darwin } fails { ReadError } {
+    if !(std.os.target() is .MacOs) { fail ReadError { message: "libproc requires macOS" } }
+    let capacity: u64 = 4096
+    while capacity <= 1_048_576 {
+        let pids = Vec.filled(capacity, 0i32)
+        let data = pids.view_of_mut()
+        let n = Darwin.pids(mut data, (capacity * 4).to_i32())
+        if n < 0 { fail ReadError { message: "proc_listallpids failed" } }
+        if n.to_u64() < capacity {
+            pids.truncate(n.to_u64())
+            return pids
+        }
+        capacity *= 2
+    }
+    fail ReadError { message: "too many processes" }
+}
+
+priv fn mac_processes(now: u64) -> Vec<Process> needs { Darwin } fails { ReadError } {
+    if !(std.os.target() is .MacOs) { fail ReadError { message: "libproc requires macOS" } }
+    let tb = Timebase {}
+    if Darwin.timebase(mut tb) != 0 || tb.denom == 0 { fail ReadError { message: "mach_timebase_info failed" } }
+    let rows: Vec<Process> = []
+    let buf = [0u8; 232]
+    for pid in mac_pids()? {
+        if pid <= 0 { continue }
+        // proc_taskallinfo = proc_bsdinfo (136 bytes) + proc_taskinfo (96).
+        if Darwin.info(pid, 2, 0, mut buf, 232) != 232 {
+            // PROC_PIDT_SHORTBSDINFO remains available for many protected tasks.
+            if Darwin.info(pid, 13, 0, mut buf, 64) == 64 {
+                rows.push(Process {
+                    pid: pid.to_u64(), parent: std.bytes.load_u32_le(buf, 4).to_u64()
+                    name: c_name(buf[16..32]), uid: std.bytes.load_u32_le(buf, 36), restricted: true
+                })
+            }
+            continue
+        }
+        let name = if buf[64] == 0 { c_name(buf[48..64]) } else { c_name(buf[64..96]) }
+        let born = std.bytes.load_u64_le(buf, 120)
+        let p = Process {
+            pid: pid.to_u64(), name, parent: std.bytes.load_u32_le(buf, 16).to_u64()
+            uid: std.bytes.load_u32_le(buf, 20)
+            start: born * 1_000_000 + std.bytes.load_u64_le(buf, 128)
+            age: std.u64.saturating_sub(now, born)
+            state: match std.bytes.load_u32_le(buf, 4) {
+                1 => "idle", 2 => if std.bytes.load_u32_le(buf, 224) == 0 { "sleep" } else { "run" }
+                3 => "sleep", 4 => "stopped", 5 => "zombie", _ => "unknown"
+            }
+        }
+        p.rss = std.bytes.load_u64_le(buf, 144)
+        p.threads = std.bytes.load_u32_le(buf, 220).to_u64()
+        let ticks = std.bytes.load_u64_le(buf, 152) + std.bytes.load_u64_le(buf, 160)
+        p.cpu_ns = std.sys.telemetry_mul_div(ticks, tb.numer.to_u64(), tb.denom.to_u64())
+        rows.push(p)
+    }
+    rows
+}
+
+priv fn read_macos(mut s: Sample, page: u64, with_processes: bool)
+    needs { Darwin, std.Unsafe, std.sys.Clock } fails { ReadError }
+{
+    if !(std.os.target() is .MacOs) { fail ReadError { message: "Mach requires macOS" } }
+    let task = Darwin.task()
+    let host = Darwin.host()
+    defer {
+        let _ = Darwin.release(task, host)
+        let _ = Darwin.release(task, task)
+    }
+    let now = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+    if mac_value(c"kern.boottime", 8) is .Some(boot) {
+        s.uptime = std.u64.saturating_sub(now, std.bytes.load_u64_le(boot, 0))
+    }
+    s.cores = mac_cores(host, task)?
+    mac_memory(mut s, host, page)?
+    s.links = mac_links()
+    s.drives = mac_drives()
+    if with_processes { s.processes = mac_processes(now)? }
+}

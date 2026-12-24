@@ -1,0 +1,160 @@
+namespace hemotop
+
+priv const PROGRAM: str = "hemotop"
+
+/// Live CPU, memory, disk, network and process monitor. Press ? for keys.
+@derive(cli.Command)
+priv struct Options {
+    @cli.Command(short: "u", default: "2000", value_name: "MS", help: "Refresh interval in milliseconds (100 to 86400000)")
+    priv update: u64
+    @cli.Command(short: "f", default: "", value_name: "TEXT", help: "Filter processes by program, user or PID")
+    priv filter: str
+    @cli.Command(short: "p", default: "0", value_name: "ID", help: "Layout: 0 all, 1 processes + CPU, 2 system, 3 CPU + network")
+    priv preset: u64
+    @cli.Command(default: "cpu", value_name: "KEY", help: "Sort by pid, program, threads, user, memory or cpu")
+    priv sort: str
+    @cli.Command(help: "Reverse the process sort order")
+    priv reverse: bool
+    @cli.Command(help: "Group processes under their parents")
+    priv tree: bool
+    @cli.Command(short: "l", help: "Limit colors to the 256-color palette")
+    priv low_color: bool
+    @cli.Command(short: "t", help: "Use ASCII graph symbols and at most 16 colors")
+    priv tty: bool
+    @cli.Command(help: "Print a single plain snapshot (automatic when piped)")
+    priv once: bool
+}
+
+priv fn output(bytes: [u8]) -> u8 needs { std.sys.Stdio } {
+    try {
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(bytes)?
+        0
+    } catch {
+        std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("$PROGRAM: stdout: $kind"); 1 }
+    }
+}
+
+priv fn plain(g: terminal.Grid) -> str {
+    let text = ""
+    for y in 0..g.rows {
+        for x in 0..g.cols { text.push(terminal.cell_text(g, x, y)) }
+        text.push("\n")
+    }
+    text
+}
+
+priv fn snapshot(mut d: Dashboard, ascii: bool) -> str {
+    let grid = terminal.new_grid(100, 27)
+    if ascii { grid.glyphs = .Ascii }
+    render(mut grid, mut d, false)
+    plain(grid)
+}
+
+priv fn drive(mut host: terminal.Host, mut d: Dashboard, mut users: Map<u32, str>, caps: terminal.Caps)
+    needs { Metrics, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } fails { ReadError }
+{
+    let ws = host.size()
+    let screen = terminal.Screen.from_caps(caps, .Dark, ws.ws_col, ws.ws_row)
+    let buf = [0u8; 1024]
+    let due = host.now() + d.interval * 1_000_000
+    let rev: u64 = 1
+    while host.is_tty() {
+        if host.now() >= due {
+            let next = Metrics.read(mut users, sampling_processes(d))?
+            refresh(mut d, move next)
+            due = host.now() + d.interval * 1_000_000
+            rev += 1
+        }
+        if screen.stale(rev) { render(mut screen.grid, mut d, true) }
+        let count = screen.present(rev)
+        if !host.show(mut screen, count) { break }
+        host.sync_input_deadline(screen.esc_due)
+        let n = host.read(screen.wait_deadline(due), mut buf)
+        if n < 0 { break }
+        screen.keys_from_host(host)
+        loop {
+            let event = screen.read_event(buf[0..n.to_u64()])
+            if event is .None { break }
+            if event is .Mouse { kind, .. } && kind == terminal.MOUSE_MOVE { continue }
+            let interval = d.interval
+            let active = sampling_processes(d)
+            if event is .Paste { span } && d.table.editing {
+                let pasted = std.text.from_utf8_lossy(screen.rx.view_span(span))
+                d.table.filter.push(terminal.sanitize_visible(pasted))
+                arrange(mut d.table, d.sample.processes)
+            } else if handle(mut d, event, screen.grid.cols, screen.grid.rows) { return }
+            if interval != d.interval { due = host.now() + d.interval * 1_000_000 }
+            if !active && sampling_processes(d) { due = host.now() }
+            rev += 1
+        }
+    }
+}
+
+priv fn start(opts: Options, sort: Sort) -> u8
+    needs { Metrics, std.sys.Stdio, std.sys.Env, std.sys.Clock, terminal.HostSys, std.os.Libc, std.os.ExitCleanup }
+    fails { ReadError }
+{
+    let users: Map<u32, str> = Map.new()
+    let panels = PRESETS[opts.preset]
+    let first = Metrics.read(mut users, panels[3])?
+    let d = Dashboard {
+        interval: opts.update, model: Metrics.model(), process_at: first.at, sample: first
+        panels, preset: opts.preset
+        table: Table { sort, reverse: opts.reverse, as_tree: opts.tree, filter: terminal.sanitize_visible(opts.filter) }
+    }
+    // Start with a measured interval, never a boot-to-date average or a made-up graph.
+    std.sys.Clock.sleep(std.time.millis(std.num.min(200u64, opts.update).to_i64()))
+    refresh(mut d, Metrics.read(mut users, panels[3])?)
+    if opts.once || !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
+        return output(snapshot(mut d, opts.tty))
+    }
+    let caps = terminal.caps_from_env()
+    if opts.tty {
+        caps.glyphs = .Ascii
+        caps.glyph_override = true
+        if !(caps.color is .Mono) { caps.color = .C16 }
+    } else if opts.low_color && caps.color is .Truecolor { caps.color = .C256 }
+    let host = terminal.Host.open_options(terminal.HostOptions { probes: !opts.tty && !opts.low_color })
+    let result = try drive(mut host, mut d, mut users, caps)
+    let status = terminal.Host.close(move host)
+    if result is .Err(err) { fail err }
+    if status != 0 { fail ReadError { message: "terminal error $status" } }
+    0
+}
+
+priv fn run(args: Vec<str>) -> u8
+    needs { Metrics, std.sys.Stdio, std.sys.Env, std.sys.Clock, terminal.HostSys, std.os.Libc, std.os.ExitCleanup }
+{
+    let opts = try { cli.parse_versioned<Options>(PROGRAM, "$PROGRAM 0.1.0 (Blood)", args)? } catch {
+        u => return match u.kind {
+            .Version | .Help { .. } | .Completion { .. } => output(u.message)
+            .Error { .. } => { std.sys.Stdio.eprintln(terminal.sanitize(cli.show(move u))); 2 }
+        }
+    }
+    if opts.update < MIN_MS || opts.update > MAX_MS {
+        std.sys.Stdio.eprintln("$PROGRAM: --update must be between $MIN_MS and $MAX_MS milliseconds")
+        return 2
+    }
+    if opts.preset >= PRESETS.len() {
+        std.sys.Stdio.eprintln("$PROGRAM: --preset takes 0, 1, 2 or 3")
+        return 2
+    }
+    let sort = for k in COLUMNS {
+        if sort_label(k) == opts.sort { break k }
+    } else {
+        std.sys.Stdio.eprintln("$PROGRAM: --sort takes pid, program, threads, user, memory or cpu")
+        return 2
+    }
+    try { start(opts, sort)? } catch {
+        ReadError { message } => { std.sys.Stdio.eprintln("$PROGRAM: $message"); 1 }
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live,
+        terminal.HostSys, std.os.Libc, std.os.ExitCleanup, Posix, Darwin, std.Unsafe
+    } {
+        provide { Live } { run(std.os.args()) }
+    }
+}

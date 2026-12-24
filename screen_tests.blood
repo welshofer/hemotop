@@ -1,0 +1,77 @@
+namespace hemotop
+
+test "dashboard shows both transfer directions and full 64-bit totals as plain text" {
+    let d = dashboard()
+    d.sample.links[0].received = 29_941_075_544
+    let frame = snapshot(mut d, false)
+    assert frame.contains("1 CPU") && frame.contains("20.0%")
+    assert frame.contains("2 MEM") && frame.contains("Disk /")
+    assert frame.contains("3 NET") && frame.contains("en0") && frame.contains("27.9G total")
+    assert frame.contains("4 PROC") && frame.contains("Parent") && frame.contains("Child")
+    assert !frame.contains("\u{1b}") && frame.contains("Down 9.8K/s") && frame.contains("Up   30B/s")
+    for line in frame.lines() { assert line.str_width() == 100 }
+}
+
+test "narrow and resized dashboards keep rows within panels for every toggle combination" {
+    let d = dashboard()
+    let _ = key(mut d, terminal.KEY_ENTER, 8)
+    assert !layout(d, 52, 14).message.is_empty()
+    assert layout(d, 72, 19).message.is_empty()
+    for dims in [(1u64, 1u64), (40, 7), (54, 13), (64, 20), (72, 19), (80, 24), (132, 41)] {
+        let g = terminal.new_grid(dims.0, dims.1)
+        for mask in 0..16 {
+            for i in 0..4 { d.panels[i] = (mask & (1u64 << i)) != 0 }
+            render(mut g, mut d, true)
+            let l = layout(d, dims.0, dims.1)
+            if l.message.is_empty() {
+                for a in [l.cpu, l.mem, l.net, l.proc] {
+                    if a.is_empty() { continue }
+                    assert a.right() <= dims.0 && a.bottom() < dims.1
+                    assert terminal.cell_text(g, a.right() - 1, a.bottom() - 1) == "╯"
+                }
+            }
+        }
+    }
+}
+
+test "decoded keys and mouse select, inspect, and filter actual process rows" {
+    let d = dashboard()
+    let l = layout(d, 80, 24)
+    let click = terminal.Event.Mouse {
+        kind: terminal.MOUSE_PRESS, button: 0, mods: 0
+        col: l.proc.x.to_u32() + 2, row: l.proc.y.to_u32() + 3
+    }
+    assert !handle(mut d, click, 80, 24) && d.table.cursor == 1
+    let screen = terminal.Screen.new(terminal.Look { theme: .Dark, depth: .Truecolor }, 80, 24)
+    for bytes in ["\r", "/ALICE\r", "?"] {
+        screen.keys_from_start()
+        loop {
+            let event = screen.read_event(bytes)
+            if event is .None { break }
+            assert !handle(mut d, event, 80, 24)
+        }
+        render(mut screen.grid, mut d, true)
+        let text = plain(screen.grid)
+        if bytes == "\r" { assert text.contains("Parent 0") && text.contains("threads") }
+        if bytes == "/ALICE\r" { assert text.contains("/ALICE") && !text.contains("Child") }
+        if bytes == "?" { assert text.contains("Toggle process details") }
+    }
+    assert !handle(mut d, .Key { code: 'q', mods: 0, kind: terminal.KEY_RELEASE }, 80, 24)
+    assert handle(mut d, .Key { code: 'c', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, 80, 24)
+}
+
+test "preset changes reflow the panels and clickable tags follow their new coordinates" {
+    let d = dashboard()
+    let _ = key(mut d, 'p', 10)
+    let l = layout(d, 90, 25)
+    assert l.proc.bottom() == l.cpu.y.to_u64() && l.mem.is_empty() && l.net.is_empty()
+    let plus = terminal.Event.Mouse {
+        kind: terminal.MOUSE_PRESS, button: 0, mods: 0, col: 86, row: l.cpu.y.to_u32()
+    }
+    let original = d.interval
+    assert !handle(mut d, plus, 90, 25) && d.interval == original + 100
+    let _ = key(mut d, 'p', 10)
+    assert !sampling_processes(d) && !snapshot(mut d, false).contains("4 PROC")
+    let _ = key(mut d, 'P', 10)
+    assert sampling_processes(d) && snapshot(mut d, false).contains("4 PROC")
+}

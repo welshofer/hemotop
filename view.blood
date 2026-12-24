@@ -1,0 +1,285 @@
+namespace hemotop
+
+priv struct Layout {
+    priv cpu: ui.tokens.Area = ui.tokens.Area.zero()
+    priv mem: ui.tokens.Area = ui.tokens.Area.zero()
+    priv net: ui.tokens.Area = ui.tokens.Area.zero()
+    priv proc: ui.tokens.Area = ui.tokens.Area.zero()
+    priv message: str = ""
+}
+
+priv fn layout(d: Dashboard, width: u64, height: u64) -> Layout {
+    let panels = d.panels
+    let side = panels[1] || panels[2]
+    if !panels[0] && !side && !panels[3] {
+        return Layout { message: "Press 1, 2, 3 or 4 to show a panel" }
+    }
+    let across = panels[1] && panels[2] && !panels[3] && width >= 64
+    let min_side: u64 = if panels[1] && panels[2] && !across { 12 } else if side || panels[3] { 6 } else { 0 }
+    let min_w: u64 = if side && panels[3] { 72 } else if panels[0] { 54 } else { 40 }
+    let min_h = min_side + (if panels[0] { 6 } else { 0 }) + 1
+    if width < min_w || height < min_h {
+        return Layout { message: "Resize to ${min_w}x$min_h or hide panels with 1-4" }
+    }
+    let body = height - 1
+    let l = Layout {}
+    let cpu_h: u64 = 0
+    if panels[0] {
+        cpu_h = if min_side == 0 { body } else { std.num.min(body - min_side, std.num.max(8u64, body / 3)) }
+        l.cpu = terminal.rect(0, if d.preset == 1 { body - cpu_h } else { 0 }, width, cpu_h)
+    }
+    let top = if d.preset == 1 { 0 } else { cpu_h }
+    let lower = body - cpu_h
+    let left = if !side { 0 } else if !panels[3] { width } else { std.num.max(32u64, width * 39 / 100) }
+    if panels[3] { l.proc = terminal.rect(left, top, width - left, lower) }
+    if across {
+        l.mem = terminal.rect(0, top, left / 2, lower)
+        l.net = terminal.rect(left / 2, top, left - left / 2, lower)
+    } else {
+        let split = if !panels[1] { 0 } else if !panels[2] { lower } else { (lower + 1) / 2 }
+        if panels[1] { l.mem = terminal.rect(0, top, left, split) }
+        if panels[2] { l.net = terminal.rect(0, top + split, left, lower - split) }
+    }
+    l
+}
+
+@derive(Copy)
+priv struct Palette {
+    priv cpu: terminal.Color
+    priv mem: terminal.Color
+    priv net: terminal.Color
+    priv proc: terminal.Color
+    priv hot: terminal.Color
+    priv muted: terminal.Color
+    priv track: terminal.Color
+}
+
+priv fn palette(light: bool) -> Palette {
+    if light {
+        Palette {
+            cpu: terminal.rgb(0, 117, 86), mem: terminal.rgb(112, 64, 182)
+            net: terminal.rgb(0, 102, 166), proc: terminal.rgb(164, 84, 8)
+            hot: terminal.rgb(182, 40, 69), muted: terminal.rgb(78, 92, 115), track: terminal.rgb(193, 202, 212)
+        }
+    } else {
+        Palette {
+            cpu: terminal.rgb(89, 225, 177), mem: terminal.rgb(192, 159, 255)
+            net: terminal.rgb(98, 193, 255), proc: terminal.rgb(255, 195, 113)
+            hot: terminal.rgb(255, 106, 128), muted: terminal.rgb(151, 166, 188), track: terminal.rgb(62, 78, 98)
+        }
+    }
+}
+
+priv fn ink(color: terminal.Color) -> terminal.Style { terminal.style_fg(color) }
+priv fn bold(color: terminal.Color) -> terminal.Style { terminal.style_full(color, .Default, terminal.ATTR_BOLD) }
+
+priv fn put(mut g: terminal.Grid, x: u64, y: u64, w: u64, text: str, style: terminal.Style) {
+    let _ = terminal.put_str_clipped(mut g, x, y, w, text, style)
+}
+
+priv fn right(mut g: terminal.Grid, end: u64, y: u64, w: u64, text: str, style: terminal.Style) {
+    let width = std.num.min(w, end)
+    put(mut g, end - std.num.min(width, text.str_width()), y, width, text, style)
+}
+
+priv fn tag_width(a: ui.tokens.Area, tag: str) -> u64 {
+    std.num.min((a.w.to_u64() - 4) / 2, tag.str_width() + 2)
+}
+
+priv fn interval_tag(d: Dashboard) -> str { "- ${d.interval}ms +" }
+priv fn interface_tag(link: Link) -> str { "b < ${link.name} > n" }
+priv fn sort_tag(t: Table) -> str {
+    let direction = if descending(t.sort) != t.reverse { "↓" } else { "↑" }
+    "< ${sort_label(t.sort)} $direction >"
+}
+
+priv fn frame(mut g: terminal.Grid, a: ui.tokens.Area, color: terminal.Color, title: str, tag: str) {
+    terminal.draw_box(mut g, a, .Rounded, ink(color))
+    let w = a.w.to_u64() - 4
+    let y = a.y.to_u64()
+    let space = tag_width(a, tag)
+    let _ = terminal.put_str_fit(mut g, a.x.to_u64() + 2, y, w - space - 1, " $title ", bold(color), .Right)
+    put(mut g, a.right() - 2 - space, y, space, " ${ui.tokens.fit(tag, space - 2, .Middle)} ", bold(.Default))
+}
+
+priv fn decimal(tenths: u64) -> str { "${tenths / 10}.${tenths % 10}" }
+
+priv fn size_text(bytes: u64) -> str {
+    let units: [str; 7] = ["B", "K", "M", "G", "T", "P", "E"]
+    let step: u64 = 1
+    let unit: u64 = 0
+    while bytes / step >= 1024 && unit < 6 { step *= 1024; unit += 1 }
+    let n = bytes / step
+    if unit == 0 || n >= 100 { return "$n${units[unit]}" }
+    let tenths = n * 10 + (bytes % step * 10 + step / 2) / step
+    if tenths % 10 == 0 { "${tenths / 10}${units[unit]}" } else { "${decimal(tenths)}${units[unit]}" }
+}
+
+priv fn duration(seconds: u64) -> str {
+    let h = seconds / 3600 % 24
+    let m = seconds / 60 % 60
+    if seconds >= 86400 { "${seconds / 86400}d ${h}h ${m}m" }
+    else if h > 0 { "${h}h ${m}m" }
+    else { "${m}m ${seconds % 60}s" }
+}
+
+priv fn heat(p: Palette, value: u64) -> terminal.Color {
+    if value >= 850 { p.hot } else if value >= 600 { p.proc } else { p.cpu }
+}
+
+priv fn meter(mut g: terminal.Grid, x: u64, y: u64, w: u64, value: u64, color: terminal.Color, p: Palette) {
+    let amount = (std.num.min(1000u64, value) * 8 * w + 500) / 1000
+    for i in 0..w {
+        if i * 8 < amount {
+            let n = std.num.min(8u64, amount - i * 8)
+            terminal.put_eighth_h(mut g, x + i, y, n.to_u8(), ink(color))
+        } else {
+            let track = if g.glyphs is .Ascii { "." } else { "░" }
+            put(mut g, x + i, y, 1, track, ink(p.track))
+        }
+    }
+}
+
+priv fn graph(mut g: terminal.Grid, area: ui.tokens.Area, h: History, scale: u64, color: terminal.Color, p: Palette) {
+    let height = area.h.to_u64()
+    if height == 0 { return }
+    let floor = area.bottom() - 1
+    for ago in 0..area.w.to_u64() {
+        let x = area.right() - 1 - ago
+        let level = std.sys.telemetry_mul_div(recent(h, ago), height * 8, scale)
+        if level == 0 {
+            put(mut g, x, floor, 1, if g.glyphs is .Ascii { "." } else { "·" }, ink(p.track))
+        } else {
+            for j in 0..std.num.min(height, (level + 7) / 8) {
+                let n = std.num.min(8u64, level - j * 8)
+                terminal.put_eighth_v(mut g, x, floor - j, n.to_u8(), ink(color))
+            }
+        }
+    }
+}
+
+priv fn cpu_panel(mut g: terminal.Grid, a: ui.tokens.Area, d: Dashboard, p: Palette, interactive: bool) {
+    let x = a.x.to_u64() + 2
+    let y = a.y.to_u64() + 1
+    let w = a.w.to_u64() - 4
+    let h = a.h.to_u64() - 2
+    let n = d.sample.cores.len()
+    let cols = std.num.max(1u64, std.num.min((n + h - 1) / h, (w - 27) / 10))
+    let cell = std.num.clamp((w - 28) / cols, 10u64, 18u64)
+    let left = w - cols * cell - 3
+    let tag = if interactive { interval_tag(d) } else { "$PROGRAM / Blood" }
+    frame(mut g, a, p.cpu, "1 CPU   ${d.model}   $n cores", tag)
+    put(mut g, x, y, 5, "Total", bold(.Default))
+    let color = heat(p, d.cpu.busy)
+    meter(mut g, x + 6, y, left - 14, d.cpu.busy, color, p)
+    right(mut g, x + left, y, 7, "${decimal(d.cpu.busy)}%", bold(color))
+    graph(mut g, terminal.rect(x, y + 1, left, h - 3), d.trend, 1000, p.cpu, p)
+    put(mut g, x, y + h - 2, left, "User ${decimal(d.cpu.user)}%  Sys ${decimal(d.cpu.system)}%", ink(.Default))
+    put(mut g, x, y + h - 1, left, "Load ${d.sample.load}", ink(p.muted))
+    if d.sample.uptime > 0 {
+        put(mut g, x, a.bottom() - 1, left, " up ${duration(d.sample.uptime)} ", ink(p.muted))
+    }
+    terminal.vline(mut g, x + left + 1, y, h, .Single, ink(p.track))
+    let per_col = std.num.max(1u64, std.num.min(h, (n + cols - 1) / cols))
+    for i in 0..std.num.min(n, cols * per_col) {
+        let core = d.sample.cores[i]
+        let cx = x + left + 3 + i / per_col * cell
+        let cy = y + i % per_col
+        if i + 1 == cols * per_col && i + 1 < n {
+            put(mut g, cx, cy, cell, "+${n - i} more", ink(p.muted))
+            break
+        }
+        let end = cx + cell - 1
+        let label = "${core.id}"
+        let digits = std.num.max(2u64, label.len())
+        right(mut g, cx + digits, cy, digits, label, ink(p.muted))
+        meter(mut g, cx + digits + 1, cy, std.u64.saturating_sub(cell, digits + 7), core.busy, heat(p, core.busy), p)
+        right(mut g, end, cy, 4, "${(core.busy + 5) / 10}%", ink(.Default))
+    }
+}
+
+priv fn gauge(mut g: terminal.Grid, a: ui.tokens.Area, y: u64, label: str, space: Space, color: terminal.Color, p: Palette) {
+    let x = a.x.to_u64() + 2
+    let w = a.w.to_u64() - 4
+    let v = percent(space.used, space.total)
+    let text = if space.total == 0 { "none" } else { "${size_text(space.used)}/${size_text(space.total)}" }
+    put(mut g, x, y, 6, label, ink(.Default))
+    meter(mut g, x + 7, y, w - 24, v, color, p)
+    right(mut g, x + w - 5, y, 11, text, ink(p.muted))
+    if space.total > 0 { right(mut g, x + w, y, 4, "${(v + 5) / 10}%", bold(color)) }
+}
+
+priv fn rate_chart(mut g: terminal.Grid, a: ui.tokens.Area, label: str, speed: u64,
+                   total: Option<u64>, history: History, minimum: u64, color: terminal.Color, p: Palette) {
+    let w = a.w.to_u64()
+    let y = a.y.to_u64()
+    let high = peak(history, w)
+    let tag = if total is .Some(n) { "${size_text(n)} total" } else { "max ${size_text(high)}/s" }
+    put(mut g, a.x.to_u64(), y, w / 2, "$label ${size_text(speed)}/s", bold(color))
+    right(mut g, a.right(), y, w / 2, tag, ink(p.muted))
+    let (_, plot) = a.split_top(1, 0)
+    graph(mut g, plot, history, std.num.max(minimum, high), color, p)
+}
+
+priv fn memory_panel(mut g: terminal.Grid, a: ui.tokens.Area, d: Dashboard, p: Palette) {
+    let x = a.x.to_u64() + 2
+    let y = a.y.to_u64() + 1
+    let w = a.w.to_u64() - 4
+    let h = a.h.to_u64() - 2
+    if d.io_view {
+        frame(mut g, a, p.mem, "2 DISK I/O", "all drives")
+        if d.io is .Some(io) {
+            let (r, wr) = a.inset(2, 1).split_top((h / 2).to_u16(), 0)
+            rate_chart(mut g, r, "Read", io.read, .None, d.reads, 1, p.mem, p)
+            rate_chart(mut g, wr, "Write", io.written, .None, d.writes, 1, p.proc, p)
+        } else { put(mut g, x, y, w, "Disk I/O unavailable", ink(p.muted)) }
+        return
+    }
+    let ram = d.sample.ram
+    frame(mut g, a, p.mem, "2 MEM", "${size_text(ram.total)} RAM")
+    gauge(mut g, a, y, "Used", ram, p.mem, p)
+    let avail = size_text(std.u64.saturating_sub(ram.total, ram.used))
+    put(mut g, x, y + 1, w, "Avail $avail", ink(.Default))
+    right(mut g, x + w, y + 1, w / 2, "Cache ${size_text(d.sample.cached)}", ink(p.muted))
+    let reserve = if d.disk { std.num.min(3u64, h - 3) } else { 0 }
+    let swap_y = y + h - reserve - 1
+    graph(mut g, terminal.rect(x, y + 2, w, swap_y - y - 2), d.ram, 1000, p.mem, p)
+    if d.sample.swap is .Some(swap) { gauge(mut g, a, swap_y, "Swap", swap, p.net, p) }
+    else { put(mut g, x, swap_y, w, "Swap unavailable", ink(p.muted)) }
+    if d.disk {
+        let disk_y = swap_y + (if reserve == 3 { 2 } else { 1 })
+        if reserve == 3 { terminal.hline(mut g, x, swap_y + 1, w, .Single, ink(p.track)) }
+        if d.sample.disk is .Some(space) { gauge(mut g, a, disk_y, "Disk /", space, p.proc, p) }
+        else { put(mut g, x, disk_y, w, "Disk / unavailable", ink(p.muted)) }
+        if reserve == 1 { return }
+        if d.io is .Some(io) {
+            put(mut g, x, disk_y + 1, w / 2, "Read ${size_text(io.read)}/s", ink(p.mem))
+            right(mut g, x + w, disk_y + 1, w / 2, "Write ${size_text(io.written)}/s", ink(p.proc))
+        } else { put(mut g, x, disk_y + 1, w, "Disk I/O unavailable", ink(p.muted)) }
+    }
+}
+
+priv fn network_panel(mut g: terminal.Grid, a: ui.tokens.Area, d: Dashboard, p: Palette, interactive: bool) {
+    let x = a.x.to_u64() + 2
+    let y = a.y.to_u64() + 1
+    let w = a.w.to_u64() - 4
+    let h = a.h.to_u64() - 2
+    let t = d.traffic
+    let .Some(index) = t.index else {
+        frame(mut g, a, p.net, "3 NET", "unavailable")
+        put(mut g, x, y, w, "No interface data", ink(p.muted))
+        return
+    }
+    let link = d.sample.links[index]
+    let tag = if interactive { interface_tag(link) } else { link.name.clone() }
+    frame(mut g, a, p.net, "3 NET", tag)
+    let base = t.baseline ?? (0u64, 0u64)
+    let minimum: u64 = 10240
+    if t.synced { minimum = std.num.max(minimum, std.num.max(peak(t.down, w), peak(t.up, w))) }
+    let (down, up) = a.inset(2, 1).split_top((h / 2).to_u16(), 0)
+    rate_chart(mut g, down, "Down", link.down, .Some(link.received - base.0), t.down, minimum, p.net, p)
+    rate_chart(mut g, up, "Up  ", link.up, .Some(link.sent - base.1), t.up, minimum, p.cpu, p)
+    let mode = if t.synced { "sync" } else { "auto" }
+    let totals = if t.baseline.is_some() { "  since reset" } else { "" }
+    put(mut g, x, a.bottom() - 1, w, " $mode scale$totals ", ink(p.muted))
+}

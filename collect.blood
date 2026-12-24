@@ -1,0 +1,159 @@
+namespace hemotop
+
+@derive(Copy)
+priv struct Space {
+    priv used: u64 = 0
+    priv total: u64 = 0
+}
+
+@derive(Copy)
+priv struct DiskIO {
+    priv read: u64 = 0
+    priv written: u64 = 0
+}
+
+@derive(Copy)
+priv struct Core {
+    priv id: u64
+    priv user: u64
+    priv system: u64
+    priv idle: u64
+    priv busy: u64 = 0
+}
+
+priv struct Link {
+    priv name: str
+    priv received: u64
+    priv sent: u64
+    priv down: u64 = 0
+    priv up: u64 = 0
+}
+
+priv struct Process {
+    priv pid: u64
+    priv parent: u64 = 0
+    priv start: u64 = 0
+    priv age: u64 = 0
+    priv uid: u32 = 0
+    priv user: str = ""
+    priv name: str
+    priv state: str = "unknown"
+    priv threads: u64 = 0
+    priv rss: u64 = 0
+    priv cpu_ns: u64 = 0
+    priv cpu: u64 = 0
+    priv restricted: bool = false
+}
+
+priv struct Sample {
+    priv at: u64 = 0
+    priv uptime: u64 = 0
+    priv load: str = ""
+    priv cores: Vec<Core> = []
+    priv ram: Space = Space {}
+    priv cached: u64 = 0
+    priv swap: Option<Space> = .None
+    priv disk: Option<Space> = .None
+    priv drives: Map<str, DiskIO> = Map.new()
+    priv links: Vec<Link> = []
+    priv processes: Vec<Process> = []
+}
+
+priv struct ReadError { priv message: str }
+
+priv extern service Posix {
+    fn page_size() -> i32 = "getpagesize"
+    fn load(@ptr mut values: [f64], count: i32) -> i32 = "getloadavg"
+    fn volume(path: std.ffi.CStr, @ptr mut data: [u64]) -> i32 = "statvfs"
+    fn account(uid: u32) -> Option<std.ffi.Ptr<std.ffi.Ptr<u8>>> = "getpwuid"
+    fn sysconf(key: i32) -> i64 = "sysconf"
+}
+
+priv fn root_disk() -> Option<Space> needs { Posix } {
+    // statvfs on LP64: two unsigned longs then block counts (32-bit on Darwin).
+    let fs = [0u64; 24]
+    if Posix.volume(c"/", mut fs) != 0 { return .None }
+    let mask = if std.os.target() is .MacOs { 0xffff_ffffu64 } else { std.u64.MAX }
+    let blocks = fs[2] & mask
+    let available = (if std.os.target() is .MacOs { fs[3] } else { fs[4] }) & mask
+    if blocks == 0 || available > blocks || fs[1] == 0 { return .None }
+    .Some(Space {
+        total: std.u64.saturating_mul(blocks, fs[1])
+        used: std.u64.saturating_mul(blocks - available, fs[1])
+    })
+}
+
+priv fn account_name(uid: u32) -> str needs { Posix, std.Unsafe } {
+    // pw_name is the first field on both hosts. Copy it before the next libc lookup.
+    let .Some(record) = Posix.account(uid) else { return "$uid" }
+    let name = record.read()
+    if name.is_null() { return "$uid" }
+    let raw = std.bytes.Bytes.new()
+    for i in 0..256 {
+        let ch = name.read_at(i)
+        if ch == 0 { break }
+        raw.push_byte(ch)
+    }
+    terminal.sanitize_visible(std.bytes.Bytes.into_str_lossy(move raw))
+}
+
+priv fn load_average() -> str needs { Posix } {
+    let values = [0.0f64; 3]
+    if Posix.load(mut values, 3) != 3 { return "unavailable" }
+    let text = ""
+    for n in values {
+        let v = (n * 100.0 + 0.5).to_u64()
+        if !text.is_empty() { text.push("  ") }
+        text.push("${v / 100}.${v / 10 % 10}${v % 10}")
+    }
+    text
+}
+
+priv fn c_name(bytes: [u8]) -> str {
+    let end = std.bytes.find_byte(bytes, 0, bytes.len(), 0)
+    terminal.sanitize_visible(std.text.from_utf8_lossy(bytes[0..end]))
+}
+
+priv service Metrics {
+    fn read(mut users: Map<u32, str>, with_processes: bool) -> Sample fails { ReadError }
+    fn model() -> str
+}
+
+priv layer Live: Metrics needs { Posix, Darwin, std.Unsafe, std.sys.Fs, std.sys.Clock } {
+    fn read(mut users: Map<u32, str>, with_processes: bool) -> Sample fails { ReadError } {
+        let page = Posix.page_size()
+        if page <= 0 { fail ReadError { message: "cannot determine page size" } }
+        let s = Sample { at: std.perf.now_ns(), load: load_average(), disk: root_disk() }
+        match std.os.target() {
+            .MacOs => read_macos(mut s, page.to_u64(), with_processes)?
+            .Linux => read_linux(mut s, page.to_u64(), with_processes)?
+            _ => fail ReadError { message: "only macOS and Linux are supported" }
+        }
+        if s.cores.is_empty() || s.ram.total == 0 {
+            fail ReadError { message: "no CPU or memory counters were returned" }
+        }
+        if with_processes && s.processes.is_empty() {
+            fail ReadError { message: "cannot read the process table" }
+        }
+        for p in mut s.processes {
+            if !users.contains(p.uid) { users.insert(p.uid, account_name(p.uid)) }
+            p.user = users.get_cloned(p.uid) ?? "${p.uid}"
+        }
+        s
+    }
+
+    fn model() -> str {
+        if std.os.target() is .MacOs {
+            if mac_value(c"machdep.cpu.brand_string", 1) is .Some(name) { return c_name(name) }
+        } else if std.os.target() is .Linux {
+            if (try proc_text("/proc/cpuinfo")) is .Ok(text) {
+                for line in text.lines() {
+                    if line.starts_with("model name") && (try line.find(":")) is .Ok(i) {
+                        return terminal.sanitize_visible(line[i + 1..line.len()].trim())
+                    }
+                }
+            }
+        }
+        "CPU"
+    }
+}

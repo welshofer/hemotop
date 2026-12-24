@@ -1,0 +1,255 @@
+namespace hemotop
+
+priv fn detail_height(t: Table, a: ui.tokens.Area) -> u64 {
+    if !t.details || t.lines.is_empty() { 0 } else if a.h >= 9 { 4 } else { 2 }
+}
+
+priv fn page_size(t: Table, a: ui.tokens.Area) -> u64 {
+    std.u64.saturating_sub(a.h.to_u64(), 3 + detail_height(t, a))
+}
+
+priv fn column_widths(w: u64) -> [u64; 6] {
+    let user: u64 = if w >= 56 { 11 } else if w >= 43 { 8 } else { 0 }
+    let threads: u64 = if w >= 51 { 4 } else { 0 }
+    let gaps: u64 = 3 + (if user > 0 { 1 } else { 0 }) + (if threads > 0 { 1 } else { 0 })
+    [7, w - 20 - user - threads - gaps, threads, user, 6, 7]
+}
+
+priv fn details(mut g: terminal.Grid, a: ui.tokens.Area, d: Dashboard, p: Palette) {
+    let row = d.sample.processes[d.table.lines[d.table.cursor].row]
+    let x = a.x.to_u64() + 2
+    let y = a.y.to_u64() + 1
+    let w = a.w.to_u64() - 4
+    put(mut g, x, y, w, "${row.pid}  ${row.name}  [${row.state}]", bold(p.proc))
+    let age = if row.restricted { "-" } else { duration(row.age) }
+    put(mut g, x, y + 1, w, "Parent ${row.parent}   Age $age   ${row.user}", ink(.Default))
+    if a.h >= 9 {
+        let stats = if row.restricted { "Task statistics restricted" } else {
+            "${row.threads} threads   ${size_text(row.rss)} RSS   ${duration(row.cpu_ns / 1_000_000_000)} CPU"
+        }
+        put(mut g, x, y + 2, w, stats, ink(p.muted))
+        terminal.hline(mut g, x, y + 3, w, .Single, ink(p.track))
+    }
+}
+
+priv fn cell_value(column: Sort, row: Process, line: Line, width: u64, d: Dashboard) -> str {
+    if row.restricted && column is .Threads | .Memory | .Cpu { return "-" }
+    match column {
+        .Pid => "${row.pid}"
+        .Name => if line.depth == 0 && !line.branch { row.name.clone() } else {
+            let indent = std.text.repeat("  ", std.num.min((width - 6) / 2, line.depth))
+            let marker = if line.collapsed { "+ " } else if line.branch { "- " } else { "└─" }
+            "$indent$marker${row.name}"
+        }
+        .Threads => "${row.threads}"
+        .User => row.user.clone()
+        .Memory => if d.table.mem_percent { "${decimal(percent(row.rss, d.sample.ram.total))}%" }
+            else { size_text(row.rss) }
+        .Cpu => if d.table.per_core { decimal(row.cpu) }
+            else { decimal(row.cpu / std.num.max(1u64, d.sample.cores.len())) }
+    }
+}
+
+priv fn process_panel(mut g: terminal.Grid, a: ui.tokens.Area, d: Dashboard, p: Palette) {
+    let t = d.table
+    let rows = d.sample.processes
+    let w = a.w.to_u64() - 4
+    let left = a.x.to_u64() + 2
+    let y = a.y.to_u64() + 1 + detail_height(t, a)
+    let title = "4 PROC  ${t.lines.len()}"
+    if t.paused { title.push("  PAUSED") }
+    if t.as_tree { title.push("  tree") }
+    frame(mut g, a, p.proc, title, sort_tag(t))
+    if t.details { details(mut g, a, d, p) }
+    let widths = column_widths(w)
+    let page = page_size(t, a)
+    let end = std.num.min(t.lines.len(), t.offset + page)
+    let headings = ["PID", "Program", "Thr", "User", if t.mem_percent { "MEM%" } else { "MEM" },
+                    if t.per_core { "CPU/1%" } else { "CPU%" }]
+    let x = left
+    for j in 0..COLUMNS.len() {
+        let span = widths[j]
+        if span == 0 { continue }
+        let column = COLUMNS[j]
+        let align_left = column is .Name | .User
+        let style = if column == t.sort { bold(p.proc) } else { ink(p.muted) }
+        if align_left { put(mut g, x, y, span, headings[j], style) }
+        else { right(mut g, x + span, y, span, headings[j], style) }
+        for i in t.offset..end {
+            let line = t.lines[i]
+            let row = rows[line.row]
+            let cy = y + 1 + i - t.offset
+            let selected = t.pinned.is_some() && t.cursor == i
+            let text = cell_value(column, row, line, span, d)
+            let color = if column is .Cpu && row.cpu > 0 { heat(p, row.cpu) }
+                        else if column is .Memory { p.mem }
+                        else if column is .Name { terminal.Color.Default } else { p.muted }
+            let cell = if selected { terminal.style_full(p.proc, .Default, terminal.ATTR_REVERSE) } else { ink(color) }
+            if selected && j == 0 { terminal.clear_rect(mut g, terminal.rect(left - 1, cy, w + 2, 1), cell) }
+            if align_left { let _ = terminal.put_str_fit(mut g, x, cy, span, text, cell, .Right) }
+            else { right(mut g, x + span, cy, span, text, cell) }
+        }
+        x += span + 1
+    }
+    if end == 0 { put(mut g, left, y + 1, w, "No matching processes", ink(p.muted)) }
+    let position = if end == 0 { " 0 " } else { " ${t.offset + 1}-$end/${t.lines.len()} " }
+    let bottom = a.bottom() - 1
+    if !t.filter.is_empty() {
+        let _ = terminal.put_str_fit(mut g, left, bottom, w - position.len() - 1, " /${t.filter} ", bold(p.proc), .Right)
+    }
+    right(mut g, a.right() - 2, bottom, w, position, ink(p.muted))
+}
+
+priv fn help_panel(mut g: terminal.Grid, p: Palette) {
+    let keys = [
+        ("1 2 3 4", "Toggle CPU, memory, network, processes")
+        ("p / P", "Next / previous layout preset")
+        ("+ / -", "Increase / decrease interval by 100 ms")
+        ("d / i", "Toggle disk usage / I/O graphs")
+        ("b / n", "Previous / next network interface")
+        ("y / z", "Sync graph scales / reset totals")
+        ("Up/Down", "Select process (or click / scroll)")
+        ("PgUp/Dn", "Move a page; Home / End jump to edges")
+        ("Left/Right", "Sort by column; r reverses")
+        ("f or /", "Filter name, user, PID; Delete clears")
+        ("Enter", "Toggle process details")
+        ("e / u", "Toggle process tree / pause list")
+        ("Space / E", "Fold selected branch / fold all")
+        ("c / %", "Per-core CPU / memory percentage")
+        ("Esc", "Close details, selection or filter")
+        ("q", "Quit")
+    ]
+    let w = std.num.min(56u64, g.cols)
+    let h = std.num.min(keys.len() + 2, g.rows)
+    if h < 3 || w < 20 { return }
+    let x = (g.cols - w) / 2
+    let y = (g.rows - h) / 2
+    let a = terminal.rect(x, y, w, h)
+    terminal.clear_rect(mut g, a, ink(.Default))
+    frame(mut g, a, p.proc, "$PROGRAM / Blood", "Esc close")
+    for i in 0..h - 2 {
+        put(mut g, x + 2, y + 1 + i, 11, keys[i].0, bold(p.cpu))
+        put(mut g, x + 13, y + 1 + i, w - 15, keys[i].1, ink(.Default))
+    }
+}
+
+priv fn footer(mut g: terminal.Grid, d: Dashboard, p: Palette) {
+    if g.rows == 0 || g.cols < 12 { return }
+    let y = g.rows - 1
+    let t = d.table
+    if t.editing {
+        let hint = if g.cols >= 48 { "Enter apply   Esc cancel" } else { "" }
+        let query = ui.tokens.fit(t.filter, g.cols - hint.len() - 12, .Left)
+        put(mut g, 1, y, g.cols - 1, "Filter: $query▏", bold(p.proc))
+        right(mut g, g.cols - 1, y, hint.len(), hint, ink(p.muted))
+        return
+    }
+    put(mut g, 1, y, PROGRAM.len(), PROGRAM, bold(p.hot))
+    let hints: Vec<(str, str)> = if d.panels[3] { [
+        ("1-4", "panels"), ("/", "filter"), ("↑↓", "select"), ("←→", "sort"),
+        ("Enter", "info"), ("e", "tree"), ("u", if t.paused { "resume" } else { "pause" })
+    ] } else { [
+        ("1-4", "panels"), ("p", "preset"), ("+/-", "interval"), ("i", "disk I/O"), ("b/n", "interface")
+    ] }
+    let x = PROGRAM.len() + 4
+    for item in hints {
+        let size = item.0.str_width() + item.1.len() + 1
+        if x + size + 16 > g.cols { break }
+        put(mut g, x, y, size, item.0, bold(p.cpu))
+        put(mut g, x + item.0.str_width() + 1, y, size, item.1, ink(p.muted))
+        x += size + 2
+    }
+    if g.cols >= PROGRAM.len() + 18 { right(mut g, g.cols - 1, y, 15, "? help  q quit", ink(.Default)) }
+}
+
+priv fn render(mut g: terminal.Grid, mut d: Dashboard, interactive: bool) {
+    terminal.clear(mut g)
+    let p = palette(d.light)
+    let l = layout(d, g.cols, g.rows)
+    if !l.message.is_empty() {
+        let x = std.u64.saturating_sub(g.cols, l.message.len()) / 2
+        put(mut g, x, g.rows / 2, g.cols, l.message, bold(p.proc))
+    } else {
+        if !l.cpu.is_empty() { cpu_panel(mut g, l.cpu, d, p, interactive) }
+        if !l.mem.is_empty() { memory_panel(mut g, l.mem, d, p) }
+        if !l.net.is_empty() {
+            let glyphs = g.glyphs
+            if d.preset == 3 { g.glyphs = .Ascii }
+            network_panel(mut g, l.net, d, p, interactive)
+            g.glyphs = glyphs
+        }
+        if !l.proc.is_empty() {
+            follow(mut d.table, page_size(d.table, l.proc))
+            process_panel(mut g, l.proc, d, p)
+        }
+    }
+    if interactive { footer(mut g, d, p) }
+    else if g.rows > 0 {
+        let note = if d.panels[3] { "MEM: resident size   CPU%: share of total CPU" } else { "Network: bytes per second" }
+        put(mut g, 1, g.rows - 1, g.cols, "Binary units   $note", ink(p.muted))
+    }
+    if d.help { help_panel(mut g, p) }
+}
+
+priv fn tag_key(a: ui.tokens.Area, tag: str, x: u64, left: u32, right: u32) -> Option<u32> {
+    let end = a.right() - 2
+    let width = tag_width(a, tag)
+    if x < end - width || x >= end { return .None }
+    .Some(if x < end - width / 2 { left } else { right })
+}
+
+priv fn click_key(l: Layout, d: Dashboard, x: u64, y: u64) -> Option<u32> {
+    if l.cpu.contains(x, y) && y == l.cpu.y.to_u64() {
+        return tag_key(l.cpu, interval_tag(d), x, '-', '+')
+    }
+    if l.net.contains(x, y) && y == l.net.y.to_u64() && d.traffic.index is .Some(i) {
+        return tag_key(l.net, interface_tag(d.sample.links[i]), x, 'b', 'n')
+    }
+    if l.proc.contains(x, y) && y == l.proc.y.to_u64() {
+        return tag_key(l.proc, sort_tag(d.table), x, terminal.KEY_LEFT, terminal.KEY_RIGHT)
+    }
+    .None
+}
+
+priv fn handle(mut d: Dashboard, event: terminal.Event, width: u64, height: u64) -> bool {
+    let l = layout(d, width, height)
+    let a = l.proc
+    let page = page_size(d.table, a)
+    if event is .Background { light, .. } { d.light = light }
+    if event is .Key { code, mods, kind, .. } && kind != terminal.KEY_RELEASE {
+        if (mods & terminal.MOD_CTRL) != 0 { return event.types('c') || code == 3 }
+        return key(mut d, code, page)
+    }
+    if d.help || d.table.editing { return false }
+    if event is .Mouse { kind, button, col, row, .. } && kind == terminal.MOUSE_PRESS && button == 0
+        && click_key(l, d, col.to_u64(), row.to_u64()) is .Some(code) {
+        return key(mut d, code, page)
+    }
+    if event is .Mouse { kind, button, col, row, .. } && a.contains(col.to_u64(), row.to_u64()) {
+        let y = a.y.to_u64() + 1 + detail_height(d.table, a)
+        let cy = row.to_u64()
+        if kind == terminal.MOUSE_SCROLL_DOWN || kind == terminal.MOUSE_SCROLL_UP {
+            let at = if kind == terminal.MOUSE_SCROLL_DOWN { d.table.cursor + 3 }
+                     else { std.u64.saturating_sub(d.table.cursor, 3) }
+            select_row(mut d.table, d.sample.processes, at)
+        } else if kind == terminal.MOUSE_PRESS && button == 0 && cy == y {
+            let x = a.x.to_u64() + 2
+            let widths = column_widths(a.w.to_u64() - 4)
+            for j in 0..widths.len() {
+                if widths[j] == 0 { continue }
+                if col.to_u64() >= x && col.to_u64() < x + widths[j] {
+                    d.table.reverse = d.table.sort == COLUMNS[j] && !d.table.reverse
+                    d.table.sort = COLUMNS[j]
+                    arrange(mut d.table, d.sample.processes)
+                    break
+                }
+                x += widths[j] + 1
+            }
+        } else if kind == terminal.MOUSE_PRESS && button == 0 && cy > y && cy <= y + page {
+            let at = d.table.offset + cy - y - 1
+            if at < d.table.lines.len() { select_row(mut d.table, d.sample.processes, at) }
+        }
+        follow(mut d.table, page)
+    }
+    false
+}
